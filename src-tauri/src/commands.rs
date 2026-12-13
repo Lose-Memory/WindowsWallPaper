@@ -342,6 +342,8 @@ pub struct GeneralView {
     pub switch_playlists_hotkey: String,
     /// 设置页「清理程序目录」那张卡片是否展开（用户折叠过就记下来，默认展开）。
     pub cleanup_expanded: bool,
+    /// 软件回收站保留的条目上限；0 = 不限制（默认）。
+    pub trash_limit: u32,
     /// 单击托盘图标做什么：`open-window` 或 `next-wallpaper`。
     pub tray_click_action: String,
 }
@@ -530,6 +532,7 @@ pub fn settings_info(state: State<'_, AppState>) -> SettingsInfo {
             show_window_hotkey: settings.general.show_window_hotkey.clone(),
             switch_playlists_hotkey: settings.general.switch_playlists_hotkey.clone(),
             cleanup_expanded: settings.general.cleanup_expanded,
+            trash_limit: settings.general.trash_limit,
             tray_click_action: settings.general.tray_click_action.as_str().to_string(),
         },
         monitors,
@@ -1433,6 +1436,8 @@ pub struct SettingsPatch {
     pub switch_playlists_hotkey: Option<String>,
     /// 设置页「清理程序目录」那张卡片展开还是折叠（用户在界面上点一次就存一次）。
     pub cleanup_expanded: Option<bool>,
+    /// 软件回收站保留的条目上限；0 = 不限制。
+    pub trash_limit: Option<u32>,
     /// 单击托盘图标做什么：`open-window` | `next-wallpaper`。
     pub tray_click_action: Option<String>,
     /// 每屏修改：键是显示器名，值是只包含"要改的字段"的对象。
@@ -1795,6 +1800,12 @@ pub fn settings_update(state: State<'_, AppState>, patch: SettingsPatch) -> Resu
         // （不重建轮播、不碰壁纸——下面的 `reload` 会因为计划没变而直接返回）。
         settings.general.cleanup_expanded = expanded;
     }
+    if let Some(limit) = patch.trash_limit {
+        // 回收站上限：同样只存设置，不重建轮播。
+        // **把上限改小不会当场删旧条目**——逐出只发生在"新放进一张使数量超限"时
+        // （见 `playback_delete_current`），这是用户 2026-12 明确的语义。
+        settings.general.trash_limit = limit;
+    }
     if let Some(action) = &patch.tray_click_action {
         // 认不出的写法**拒绝保存**而不是退回默认值：这是一个"选一个"的设置项，
         // 静默改成别的值会让用户以为界面上选的那个生效了。
@@ -2135,6 +2146,18 @@ pub fn playback_next_screen(
     monitor_name: String,
 ) -> Result<bool, String> {
     state.playback.next_screen(&monitor_name)
+}
+
+/// 单独把某一块屏退回上一张，**另一块屏不动**（1.16.0 新增）。
+///
+/// 播放页每屏卡片上一对「上一张 / 下一张」按钮里的上一张走这里；
+/// 与 `playback_next_screen` 对称，退的就是序列里的前一位。
+#[tauri::command]
+pub fn playback_previous_screen(
+    state: State<'_, AppState>,
+    monitor_name: String,
+) -> Result<bool, String> {
+    state.playback.previous_screen(&monitor_name)
 }
 
 // ---------------------------------------------------------------------------
@@ -2510,14 +2533,52 @@ pub fn playback_delete_current(
         }
     };
 
+    // 4) 回收站数量上限（用户 2026-12 的要求）：新放进一张之后若超过上限，
+    //    把**最早进入**的逐出到系统回收站（仍可从桌面回收站还原），直到不超。
+    //    上限为 0 表示不限制（默认）。
+    //    逐出用的是与相册页「删除」同一段逻辑（`trash.discard`），因此语义一致。
+    let limit = state.settings().general.trash_limit;
+    let mut evicted: u32 = 0;
+    if limit > 0 {
+        loop {
+            let items = trash.items();
+            let over = items.len().saturating_sub(limit as usize);
+            if over == 0 {
+                break;
+            }
+            // `items` 按"新的在前"排，因此最老的一条在列表末尾。
+            let Some(oldest) = items.last() else { break };
+            match trash.discard(&oldest.id) {
+                Ok(()) => {
+                    evicted += 1;
+                    log::info!(
+                        "回收站已达上限 {limit}：已把最早一条「{}」送进系统回收站",
+                        oldest.name
+                    );
+                }
+                Err(error) => {
+                    log::warn!("回收站上限：未能逐出最早条目（{error}），停止逐出");
+                    break;
+                }
+            }
+        }
+    }
+    let limit_note = if evicted > 0 {
+        format!("；回收站已达上限 {limit}，把最早的 {evicted} 条送进了系统回收站")
+    } else {
+        String::new()
+    };
+
     let file_name = std::path::Path::new(&current)
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| current.clone());
     let message = if switched {
-        format!("已把「{file_name}」移进软件回收站，正在换下一张{index_note}")
+        format!("已把「{file_name}」移进软件回收站，正在换下一张{index_note}{limit_note}")
     } else {
-        format!("已把「{file_name}」移进软件回收站；轮播没在运行，因此没有换下一张{index_note}")
+        format!(
+            "已把「{file_name}」移进软件回收站；轮播没在运行，因此没有换下一张{index_note}{limit_note}"
+        )
     };
 
     Ok(DeleteReport {

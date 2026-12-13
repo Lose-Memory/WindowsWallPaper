@@ -260,6 +260,16 @@ pub struct General {
     /// 本身**永远不在清理清单里**——这个"记住折叠"的小状态不会把自己清掉。
     #[serde(default = "default_cleanup_expanded")]
     pub cleanup_expanded: bool,
+    /// 软件回收站保留的条目上限。`0` = 不限制（默认，与旧行为一致）。
+    ///
+    /// ## 语义（用户 2026-12 的要求）
+    ///
+    /// 设成 N 之后，每当**新放进**一张（「删除当前壁纸」）使条目数超过 N，
+    /// 就把**最早进入**的那一条送进系统回收站（仍可从桌面回收站还原——
+    /// 这符合软件回收站"任何一步都可恢复"的既有设计），直到条目数回到 N。
+    /// 只在上限被新条目顶破时逐出：把上限改小不会当场删旧条目。
+    #[serde(default = "default_trash_limit")]
+    pub trash_limit: u32,
     /// 单击托盘图标做什么。见 [`TrayClickAction`]。
     ///
     /// 缺失时取默认值（[`General`] 的容器级 `#[serde(default)]` 会从
@@ -283,6 +293,12 @@ fn default_start_minimized() -> bool {
 /// 默认收起来等于把这个功能藏起来。
 fn default_cleanup_expanded() -> bool {
     true
+}
+
+/// 默认回收站数量**不限制**：旧行为（放多少留多少）保持不变，
+/// 上限由用户自己开（在回收站页设置）。
+fn default_trash_limit() -> u32 {
+    0
 }
 
 /// 默认的 NSFW 模式快捷键。
@@ -367,6 +383,7 @@ impl Default for General {
             show_window_hotkey: default_show_window_hotkey(),
             switch_playlists_hotkey: default_switch_playlists_hotkey(),
             cleanup_expanded: default_cleanup_expanded(),
+            trash_limit: default_trash_limit(),
             tray_click_action: TrayClickAction::default(),
         }
     }
@@ -883,6 +900,9 @@ const HEADER: &str = r#"# WindowsWallPaper 设置
 #                     next-wallpaper（换一张壁纸；此时**双击**打开主界面）
 #   cleanup_expanded  设置页「清理程序目录」那张卡片是否展开，默认 true
 #                     （用户在界面上折叠一次就记下来，下次进设置页照旧收着）
+#   trash_limit       软件回收站保留的条目上限；0 = 不限制（默认）。
+#                     超过上限后，新放进一张就把**最早进入**的一条送进系统回收站
+#                     （仍可还原）。在回收站页设置。
 #   layer_mode        硬件渲染层的宿主窗口形态：toplevel | child（视频壁纸用，当前不启用）
 #   volume_percent    视频壁纸的音量，0 ~ 100（当前不启用）
 #   muted             是否静音（当前不启用）
@@ -1016,6 +1036,11 @@ fn render_toml(settings: &Settings) -> String {
     out.push_str(&format!(
         "cleanup_expanded = {}\n",
         settings.general.cleanup_expanded
+    ));
+    // 软件回收站的条目上限（0 = 不限制）。写在 [general] 里的最后一个裸键。
+    out.push_str(&format!(
+        "trash_limit = {}\n",
+        settings.general.trash_limit
     ));
 
     for playlist in &settings.playlists {

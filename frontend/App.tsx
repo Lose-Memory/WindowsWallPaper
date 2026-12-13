@@ -220,7 +220,11 @@ export function App() {
           })
         : null,
       page === "trash"
-        ? React.createElement(TrashPage, { notify: showToast })
+        ? React.createElement(TrashPage, {
+            settings,
+            onSettingsChanged: setSettings,
+            notify: showToast,
+          })
         : null,
       page === "settings"
         ? React.createElement(SettingsPage, {

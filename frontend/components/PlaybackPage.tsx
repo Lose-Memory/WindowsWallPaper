@@ -234,6 +234,16 @@ export function PlaybackPage({ settings, onSettingsChanged, notify }: Props) {
                 found ? "ok" : "error",
               );
             }),
+          onPreviousScreen: () =>
+            run("退回这块屏", async () => {
+              const found = await api.playbackPreviousScreen(binding.monitorName);
+              notify(
+                found
+                  ? "已把这块屏退回上一张（另一块屏不动）"
+                  : "找不到这块屏，可能刚刚拔掉或改了显示配置",
+                found ? "ok" : "error",
+              );
+            }),
           onDeleteCurrent: () =>
             run("删除当前壁纸", async () => {
               // 后端会把"移进回收站 + 换下一张"的结果拼成一句话，原样浮出来。
@@ -470,6 +480,7 @@ function ScreenCard({
   notify,
   onScreenPause,
   onNextScreen,
+  onPreviousScreen,
   onDeleteCurrent,
 }: {
   binding: BindingView;
@@ -497,6 +508,8 @@ function ScreenCard({
   onScreenPause: (paused: boolean) => Promise<void>;
   /** 单独把这块屏切到下一张（另一块屏不动）。 */
   onNextScreen: () => Promise<void>;
+  /** 单独把这块屏退回上一张（另一块屏不动）。 */
+  onPreviousScreen: () => Promise<void>;
   /** 把这块屏正在显示的那张图移进软件回收站，并换下一张。 */
   onDeleteCurrent: () => Promise<void>;
 }) {
@@ -801,6 +814,34 @@ function ScreenCard({
       React.createElement(
         "div",
         { className: "wwp-screen-actions" },
+        // 1.16.0 起每屏一对「上一张 / 下一张」：只动这一块屏（与顶部的全局
+        // 按钮对是两回事）。显示/禁用条件与「删除当前壁纸」相同
+        //（`running && !nsfw && !fixed`），因为"在序列里前后移动"只在轮播时
+        // 有意义；此外上一张要有"当前"，下一张要有候选。
+        showScreenButtons
+          ? React.createElement(
+              "button",
+              {
+                className: "wwp-btn wwp-btn-quiet",
+                disabled: busy || !currentPath,
+                title: TIPS.screenPrevious,
+                onClick: () => void onPreviousScreen(),
+              },
+              "上一张",
+            )
+          : null,
+        showScreenButtons
+          ? React.createElement(
+              "button",
+              {
+                className: "wwp-btn wwp-btn-quiet",
+                disabled: busy || noCandidates,
+                title: TIPS.screenNext,
+                onClick: () => void onNextScreen(),
+              },
+              "下一张",
+            )
+          : null,
         showScreenButtons
           ? React.createElement(
               "button",

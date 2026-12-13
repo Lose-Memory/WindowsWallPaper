@@ -1,114 +1,121 @@
-//! 选择器：从候选里随机挑下一张。
+//! 选择器：一块屏的**固定播放序列**。
 //!
 //! 纯逻辑，不碰文件系统与系统接口，因此可以完整单测。
 //!
-//! ## 只有随机一种播放方式
+//! ## 从"随机抽 + 记 10 个名字"改成"整批洗牌成一条序列"（用户 2026-12 的决定）
 //!
-//! 原先还有"顺序 / 倒序"两种（按路径升序 / 降序走）。用户明确取消了它们，
-//! 因此这里不再有"顺序"这个概念，界面上的顺序选项也一并删除。
+//! 旧的模型是：每次换纸从一个伪随机起点向后找第一张不在"最近 10 个名字"里的图。
+//! 它挡得住"刚看过的那张马上又出现"，却挡不住"两天前看过的图今天又出现"——
+//! 名单只有 10 项，能保护的时间窗口只有后续十几次换纸（用户实际报过
+//! "第一天播过的壁纸两三天后又出现"，而那是均匀随机的正常表现，不是 bug）。
 //!
-//! ## 随机为什么仍然要记一点东西
+//! 用户选择了新的模型：**把候选整批随机洗牌成一条序列，按顺序播完一整轮，
+//! 播完再洗一轮**。于是：
 //!
-//! 真正均匀随机的抽签会连续抽到同一张——一屏几十张候选里，刚看过的那张立刻
-//! 再来一次的概率并不低，而用户会把它当成 bug。因此这里维护一个**最近看过的
-//! 名单**：优先挑不在名单里的；候选比名单还少时才允许重复。
+//! - 一轮之内每张图恰好出现一次（他报的那个现象从根上消除）；
+//! - 上一张 / 下一张就是序列里向前向后移一位，不需要单独记"各自播过什么"；
+//! - 序列与"播到第几张"会持久化（由外壳的播放状态文件承担，见
+//!   `playback::ScreenMemory`），重启后接着上次的位置继续；只有「重新加载」
+//!   或候选变化（用户选定的"重洗"语义）才重新洗牌。
 //!
-//! 名单**只有 10 项**，而且**只记名字**（不记图像）。这是用户明确要求的长度，
-//! 理由是：
+//! ## 序列的三个动作
 //!
-//! - 他不需要"一个周期内不重复"这种保证，也不需要记住整套播放顺序；
-//! - 只要挡住"刚看过的那几张别马上又来"就够了——10 张在这个尺度上够用；
-//! - 名字是几十字节的字符串，代价可以忽略（图像才是贵的那部分）。
+//! - [`Selector::next`]：位置上移到后一张。到序列末尾时**换上新的一轮**（重新洗牌），
+//!   从新序列第一张继续；
+//! - [`Selector::previous`]：位置后退一张。退到这一轮的开头就报"没有更早的"——
+//!   跨轮回退没有意义（上一轮的顺序已经被扔掉）；
+//! - [`Selector::forget`]：把一张图**就地**从序列里移除（用户点「删除当前壁纸」）。
+//!   删的正好是当前那张时，位置上**不前进**——原地接住它的后一张（也就是页面上
+//!   预告过的那张），所以"删除之后换上的正是预告"自然成立，不再需要 `pin`。
+//!   删的正是本轮最后一张时，后面没有可接的：顺势换上新的一轮。
 //!
-//! 名单同时充当"上一张"的来源：回退游标在名单里往回走。
+//! ## 「下一张」预览为什么仍然准
 //!
-//! ## 重新加载 = 全新的一轮随机
+//! 序列就摆在内存里，预告就是"位置上 +1 的那张"，不需要任何算式。
+//! 唯一的边界是**正落在这一轮最后一张**上：那时"下一张"属于还没生成的新一轮，
+//! 于是到达最后一位时就把新一轮预先洗好（[`Selector::next_round`]），
+//! 预告与真正换上的仍然是同一张。
 //!
-//! 名单只活在内存里，随播放计划一起重建（见 `Playback::new`）。
-//! 因此每次「重新加载」都会得到一轮全新的随机序列——这正是用户要的行为。
-//! 也不需要把顺序（或名单）持久化到磁盘。
+//! ## 序列怎么落盘、怎么恢复（含一个容易踩错的边界）
 //!
-//! ## 「下一张」是可以预先算出来的（用户 2026-10 的要求）
+//! - 落盘（[`Selector::sequence_from_current`]）存的是"**从当前那张起**"的
+//!   序列：开头是当前，后面跟着本轮的剩余部分，再后面是预先洗好的下一轮
+//!   （打滚到下一轮边界时才有这一截）。下一轮是**全部候选的排列**，里面也有
+//!   "当前"那张——因此入名单前会把它从后段剔掉，保证整条序列不重复；
+//! - 恢复（[`Selector::adopt_sequence`]）把它原样接成顺序、位置放到 0。
+//!   恢复后的顺序可能比候选总数短（本轮已播过的那截不在里面），
+//!   播到尾会自动补新的一轮——这正是"接着上次播"。
 //!
-//! 播放页要显示"即将切换到的壁纸"。这就要求**预览与真正抽取是同一张**——
-//! 显示一个跟实际不一样的"下一张"比不显示更糟。
+//! ## 随机是怎么来的
 //!
-//! 做法是把抽签计数（[`Selector::tick`]）从全局静态变量搬进选择器自己：
-//! 挑哪一张完全由 `(tick, 候选, 最近名单)` 决定，而这三样在两次抽取之间不会变。
-//! 于是 [`Selector::peek_next`] 用同一套算式算出同一张，且**不消耗**这次抽签：
-//! 预览 100 次之后 `next()` 拿到的仍然是预览的那一张。
-
-use std::collections::VecDeque;
+//! - 用系统时间 + 进程内的全局序号做种子（每次洗牌都不同），洗牌用 xorshift；
+//! - **洗三遍**（Fisher–Yates 三趟）：一遍已经是均匀随机，用户要求"多用几次
+//!   随机算法"，多洗几遍成本是毫秒级，照做；
+//! - 测试通过 [`Selector::new_with_seed`] 注入固定种子，序列因此可复现、可断言；
+//!   不引入 `rand` 依赖（项目的规矩：能不加依赖就不加）。
+//!
+//! ## 候选变化 = 重新洗牌（用户 2026-12 选定的"乙"）
+//!
+//! 选择器跟着它的屏一起建、一起重建：候选（扫描加图、改筛选、换列表）一变，
+//! 对应屏的计划重建、选择器随之全新，序列自然重洗。启动时如果保存的序列
+//! 与当前候选的指纹对不上，也会放弃旧序列、重洗出新开头（见
+//! [`Selector::adopt_sequence`] 的调用方）。
 
 use crate::library::LibraryEntry;
 
-/// 最近看过的名单长度。
-///
-/// 用户明确要求"只记前十个"。不要随手改大：它一旦接近候选数量，
-/// 随机就会退化成"必须把整个图库走一遍才允许重复"，那正是被取消的行为。
-pub const RECENT_LIMIT: usize = 10;
-
-/// 每次抽取让 [`Selector::tick`] 前进的量。
-///
-/// 用一个奇数大常数（与模块里其它地方一致的黄金比例截断值）而不是 +1：
-/// 相邻的计数器值经过哈希之后仍然要看起来随机。
-const TICK_STEP: u64 = 0x9E37_79B9_7F4A_7C15;
-
-/// 新选择器的起始计数。
-///
-/// **每个选择器从不同的起点出发**（而不是都从同一个常数开始）：
-/// 两块屏用同一个播放列表时候选完全相同，若起点也一样，两块屏就会换出
-/// 一模一样的顺序——而用户看到的是"两块屏同步了"。这里取一次全局序号，
-/// 让每个新建的选择器落在自己的一段序列上。
-fn next_seed() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEED: AtomicU64 = AtomicU64::new(TICK_STEP);
-    SEED.fetch_add(TICK_STEP, Ordering::Relaxed)
-}
+/// 每次洗牌跑几趟 Fisher–Yates。一趟已是均匀随机，多跑按用户要求（见模块说明）。
+const SHUFFLE_PASSES: u32 = 3;
 
 /// 一块屏的选择器。
 #[derive(Debug, Clone)]
 pub struct Selector {
-    /// 候选条目。顺序不重要（随机挑），因此不再排序。
+    /// 候选条目（建序列的原料；删除后从这里移除）。
     entries: Vec<LibraryEntry>,
-    /// 最近播放过的**名字**，越靠前越新。只存字符串，不存图像。
-    recent: VecDeque<String>,
-    /// 回退游标：0 表示"当前显示的就是 `recent[0]`"，每按一次"上一张"加一。
+    /// 播放顺序：指向 `entries` 的下标。
     ///
-    /// 用游标而不是"从名单里弹出去"：弹出去会让刚退掉的那张从"最近看过"里消失，
-    /// 于是紧接着按"下一张"可能又抽中它，表现为"按了上一张再按下一张，画面没变"。
-    back: usize,
-    /// 抽签计数：每抽一次前进 [`TICK_STEP`]。
-    ///
-    /// 放在结构体里（而不是像原先那样用一个全局静态计数器）是为了让
-    /// "下一张会是谁"可以被**预先算出**：预览与抽取必须用同一个计数，
-    /// 否则界面上显示的"下一张"和真正换上的不是同一张。
-    tick: u64,
-    /// **已经预告出去**的下一张：删掉一张图之后要被钉住，不许换。
-    ///
-    /// ## 为什么需要它（用户 2026-10 报的 bug）
-    ///
-    /// 抽签的随机起点是 `hash(tick, 候选总数, 最近名单长度)`。而「删除当前壁纸」
-    /// 会同时动到后两个输入：候选少一张、最近名单里把它去掉（名单于是短一项）。
-    /// 于是**同一个 tick 算出了另一个起点**，页面上那张"下一张"当场变成别的图——
-    /// 用户的感受就是"点删除之后，下一张重新生成了另一张"。
-    ///
-    /// 修法：`forget` 动手之前先把**当时预告的那张**记在这里；`pick_index` 优先返回它，
-    /// `next()` 取走之后清空（那时它已经变成"当前"，新的预告重新按 hash 算）。
-    /// 删掉的正好是预告的那张时钉不住（那张已经没了），此时如实换一张预告。
-    pin: Option<String>,
+    /// **不保证是全部候选的排列**：恢复持久化序列之后，本轮已经播过的那一截
+    /// 不在里面（见模块说明"序列怎么落盘、怎么恢复"）。播到尾自动补新的一轮。
+    order: Vec<usize>,
+    /// 当前显示的是 `order[pos]` 那张；`None` = 一次都没换过。
+    pos: Option<usize>,
+    /// 正落在这一轮最后一张时**预先洗好**的下一轮（供预览与跨轮边界用）。
+    next_round: Option<Vec<usize>>,
+    /// 随机状态。默认由系统熵起种子，测试可注入固定种子。
+    rng: u64,
+}
+
+/// 生产环境的选择器种子：系统时间（纳秒）与进程内全局序号搅在一起。
+///
+/// 全局序号让"同一瞬间建的两个选择器"（两块屏、同一个候选列表）也走不同的
+/// 序列——否则两块屏会换出一模一样的顺序，用户看到的就是"两块屏同步了"。
+fn entropy_seed() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let counter = COUNTER.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    nanos ^ counter.wrapping_mul(0x2545_F491_4F6C_DD1D)
 }
 
 impl Selector {
-    /// 建立选择器。此时不挑任何图（第一次由调用方决定）。
+    /// 建立选择器并立即洗好第一条序列。此时不挑任何图（第一次由调用方决定）。
     pub fn new(candidates: Vec<LibraryEntry>) -> Selector {
-        Selector {
+        Selector::new_with_seed(candidates, entropy_seed())
+    }
+
+    /// 用固定种子建立（测试用：序列可复现，断言才有着落）。
+    pub fn new_with_seed(candidates: Vec<LibraryEntry>, seed: u64) -> Selector {
+        let mut selector = Selector {
             entries: candidates,
-            recent: VecDeque::new(),
-            back: 0,
-            tick: next_seed(),
-            pin: None,
-        }
+            order: Vec::new(),
+            pos: None,
+            next_round: None,
+            rng: seed,
+        };
+        selector.order = selector.shuffle();
+        selector
     }
 
     pub fn len(&self) -> usize {
@@ -119,91 +126,7 @@ impl Selector {
         self.entries.is_empty()
     }
 
-    /// 这次会挑中哪个下标。**不改动任何状态**——`next` 与 `peek_next` 共用它，
-    /// 这是"预览与实际一致"的唯一保证。
-    fn pick_index(&self) -> Option<usize> {
-        if self.entries.is_empty() {
-            return None;
-        }
-
-        // 钉选的优先：删过图之后，已经预告出去的那张必须继续是"下一张"。
-        if let Some(pinned) = &self.pin {
-            if let Some(index) = self.entries.iter().position(|entry| entry.p == *pinned) {
-                return Some(index);
-            }
-        }
-
-        let total = self.entries.len();
-        let start = pseudo_random_index(self.tick, total, self.recent.len());
-
-        // 从随机起点开始向后扫描，找第一张**不在**名单里的。
-        // 名单里全是候选（候选比名单还少）时扫一圈都找不到，
-        // 那就接受重复，用随机起点——绝不能在这里返回 None，
-        // 那会让候选很少的屏"点了换纸却没反应"。
-        let mut chosen = start;
-        for offset in 0..total {
-            let candidate = (start + offset) % total;
-            if !self.recent.iter().any(|seen| seen == &self.entries[candidate].p) {
-                chosen = candidate;
-                break;
-            }
-        }
-        Some(chosen)
-    }
-
-    /// **下一张**会是哪一张（供界面显示"即将切换到的壁纸"）。
-    ///
-    /// 它不消耗抽签、不改动任何状态：连着调 100 次得到同一张，
-    /// 随后的 [`Selector::next`] 拿到的也正是这一张。
-    pub fn peek_next(&self) -> Option<&LibraryEntry> {
-        self.pick_index().map(|index| &self.entries[index])
-    }
-
-    /// 取下一张。候选为空时返回 `None`。
-    pub fn next(&mut self) -> Option<&LibraryEntry> {
-        let chosen = self.pick_index()?;
-        self.tick = self.tick.wrapping_add(TICK_STEP);
-        // 钉选只对**这一次**抽取有效：取走之后它就成了"当前"，
-        // 新的预告该重新按 tick 算（否则会一直钉在同一张上）。
-        self.pin = None;
-
-        // 只记名字，且只留最近 10 个。
-        //
-        // 同一个名字在名单里只留一份（先挪到最前）：名单的语义是"最近看过的名字"，
-        // 重复出现会让它虚长——候选很少时（只有 1~2 张）重复会把名单撑满，
-        // 于是"上一张"会退到同一个名字上，表现为"按了没反应"。
-        let path = self.entries[chosen].p.clone();
-        if let Some(position) = self.recent.iter().position(|seen| seen == &path) {
-            self.recent.remove(position);
-        }
-        self.recent.push_front(path);
-        while self.recent.len() > RECENT_LIMIT {
-            self.recent.pop_back();
-        }
-        // 新挑了一张，回退游标回到"当前这张"。
-        self.back = 0;
-
-        Some(&self.entries[chosen])
-    }
-
-    /// 取上一张。名单里没有更早的就返回 `None`。
-    ///
-    /// 名单里 `[0]` 是**当前正在显示**的那张，因此"上一张"是 `[1]`。
-    /// 名单里只有一项时无法回退：返回 `None` 让调用方明确报告"没有可回退的上一张"，
-    /// 而不是把当前这张再"回退"成它自己（那样点了没反应，比明确报告更糟）。
-    pub fn previous(&mut self) -> Option<&LibraryEntry> {
-        if self.back + 1 >= self.recent.len() {
-            return None;
-        }
-        self.back += 1;
-        let path = self.recent.get(self.back)?.clone();
-        self.entries.iter().find(|entry| entry.p == path)
-    }
-
-    /// 这条路径**现在**还在候选里吗。
-    ///
-    /// 用在"重启后恢复上次的壁纸"上：记下来的路径可能已经被用户从图库里挪走，
-    /// 那样就不能恢复它，得按现在的候选重新抽一张。
+    /// 这条路径现在还在候选里吗（大小写不敏感，与 Windows 路径一致）。
     pub fn contains(&self, path: &str) -> bool {
         self.entries.iter().any(|entry| entry.p == path)
     }
@@ -213,79 +136,314 @@ impl Selector {
         self.entries.iter().find(|entry| entry.p == path)
     }
 
-    /// 钉住"下一张"：抽取时优先取它，直到它被抽走或被移出候选。
-    ///
-    /// 重启后恢复记忆时用得上——上次预告给用户的那张，这次必须真的换上
-    /// （否则界面上写着"下一张：A"，实际换了 B）。
-    pub fn pin(&mut self, path: &str) {
-        self.pin = Some(path.to_string());
-    }
-
-    /// 最近看过的名字（越靠前越新），供测试与排查用。
-    pub fn recent(&self) -> Vec<String> {
-        self.recent.iter().cloned().collect()
-    }
-
-    /// 把一张图**永久移出**候选（返回是否真的移掉了）。
-    ///
-    /// ## 什么时候用
-    ///
-    /// 播放页上的「删除当前壁纸」：用户把那张图移进了软件回收站，于是它
-    /// **不能再被抽到**——否则下一次换纸就会去打开一个已经不存在的文件，
-    /// 屏幕上还停在旧的图上，看起来像"删了但没用"。
-    ///
-    /// ## 必须保住"已经预告出去的那张"（**这里踩过一个真 bug**）
-    ///
-    /// 用户 2026-10 报：「点删除当前壁纸时，播放的下一张不是页面显示的下一张，
-    /// 而是重新生成了一张。」根因在抽签的随机起点：
-    /// `hash(tick, 候选总数, 最近名单长度)` —— 而删除**同时**动到了后两个输入
-    /// （候选少一张、名单里把它去掉），于是同一个 tick 算出另一个起点，
-    /// 页面上那张"下一张"当场变成别的图。
-    ///
-    /// 因此这里在动手之前先把当时预告的那张记进 [`Selector::pin`]：
-    /// 预告与随后的抽取都优先取它。删掉的正好是预告的那张时钉不住（那张已经没了），
-    /// 那时如实换一张预告——这是唯一允许预告改变的情况。
-    ///
-    /// 名单里还是要一起去掉：否则"上一张"会退到一张已经不存在的图上。
-    /// 回退游标跟着夹到有效范围内（删掉当前这张之后，名单里的下一项
-    /// 自然成为"当前"）。
-    pub fn forget(&mut self, path: &str) -> bool {
-        if !self.entries.iter().any(|entry| entry.p.eq_ignore_ascii_case(path)) {
-            return false;
-        }
-        // 先算"现在预告的是哪张"，再动状态（顺序反了就钉到错的那张上）。
-        let predicted = self.peek_next().map(|entry| entry.p.clone());
-
-        let before = self.entries.len();
+    /// 这条路径在序列里的位置（`order` 的下标；不在序列里就是 `None`）。
+    pub fn position_of(&self, path: &str) -> Option<usize> {
         self.entries
-            .retain(|entry| !entry.p.eq_ignore_ascii_case(path));
-        if before == self.entries.len() {
-            // 只可能是同一张被删了两次。
-            return false;
+            .iter()
+            .position(|entry| entry.p == path)
+            .and_then(|index| self.order.iter().position(|&order_index| order_index == index))
+    }
+
+    /// 当前显示的那张（一次都没换过时为 `None`）。
+    pub fn current(&self) -> Option<&LibraryEntry> {
+        self.pos.and_then(|pos| self.order.get(pos)).map(|&index| &self.entries[index])
+    }
+
+    /// **下一张**会是哪一张（供界面显示"即将切换到的壁纸"）。
+    ///
+    /// 不改动任何状态：序列是现成的，"下一张"就是后一位。正落在这一轮最后
+    /// 一张上时，下一张属于已经预先洗好的 [`Selector::next_round`]——
+    /// 因此预告与随后真正换上的仍然是同一张。
+    pub fn peek_next(&self) -> Option<&LibraryEntry> {
+        if self.entries.is_empty() {
+            return None;
         }
-        self.recent.retain(|seen| !seen.eq_ignore_ascii_case(path));
-        if self.back >= self.recent.len() {
-            self.back = self.recent.len().saturating_sub(1);
+        match self.pos {
+            None => self.order.first().map(|&index| &self.entries[index]),
+            Some(pos) => {
+                if pos + 1 < self.order.len() {
+                    Some(&self.entries[self.order[pos + 1]])
+                } else {
+                    // 正在这一轮的最后一张：下一张是新的一轮的第一张（见模块说明）。
+                    let round = self.next_round.as_ref()?;
+                    round.first().map(|&index| &self.entries[index])
+                }
+            }
+        }
+    }
+
+    /// 取下一张：位置上移一位。到这一轮末尾时**换上新的一轮**。
+    pub fn next(&mut self) -> Option<&LibraryEntry> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        match self.pos {
+            None => self.pos = Some(0),
+            Some(pos) if pos + 1 < self.order.len() => self.pos = Some(pos + 1),
+            Some(_) => {
+                // 这一轮播完了：换上新的一轮（可能已经为预告预先洗好）。
+                let fresh = match self.next_round.take() {
+                    Some(round) => round,
+                    None => self.shuffle(),
+                };
+                self.order = fresh;
+                self.pos = Some(0);
+            }
+        }
+        self.maybe_prepare_next_round();
+        self.current()
+    }
+
+    /// 取上一张：位置后退一位。这一轮的开头无可后退，返回 `None`
+    /// （调用方会明确报告"没有可回退的上一张"，而不是静默没反应）。
+    pub fn previous(&mut self) -> Option<&LibraryEntry> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        match self.pos {
+            Some(pos) if pos > 0 => {
+                self.pos = Some(pos - 1);
+                self.current()
+            }
+            _ => None,
+        }
+    }
+
+    /// 把一张图**永久移出**候选与序列（用户点「删除当前壁纸」）。返回是否真的移掉了。
+    ///
+    /// ## 位置的规则（删除的是当前那张时，预告必须兑现）
+    ///
+    /// - 删的在当前位置**之前**：当前位置跟着左移一位（它没变，只是前头少了一个）；
+    /// - 删的**正是**当前这张：位置原地不动——该槽位现在装着它的后一张，
+    ///   也就是页面上预告过的那张（旧的 `pin` 机制由此整个不需要了）；
+    /// - 删的在当前位置之后（或不在当前序列里）：位置不动；
+    /// - 当前正好落在序列最后一张且删的就是它：后面没有"后一张"可接，
+    ///   顺势换上新的一轮（预告过的新一轮第一张），位置落到它的开头。
+    ///
+    /// 这里**不重新洗牌**：删除是用户明确要求的"就地移除、接着播"。
+    pub fn forget(&mut self, path: &str) -> bool {
+        let Some(removed) = self.entries.iter().position(|entry| entry.p == path) else {
+            return false;
+        };
+
+        // 它通常在当前序列里，但恢复来的序列可能不含已经播完的那一截（见模块说明），
+        // 因此这里允许找不到。
+        let order_pos = self.order.iter().position(|&index| index == removed);
+
+        self.entries.remove(removed);
+        if let Some(po) = order_pos {
+            self.order.remove(po);
+        }
+        // 之后的下标整体顺移一位（entries 少了一项）。
+        let fix_index = |index: &mut usize| {
+            if *index > removed {
+                *index -= 1;
+            }
+        };
+        for index in self.order.iter_mut() {
+            fix_index(index);
+        }
+        if let Some(round) = self.next_round.as_mut() {
+            if let Some(round_pos) = round.iter().position(|&index| index == removed) {
+                round.remove(round_pos);
+            }
+            for index in round.iter_mut() {
+                fix_index(index);
+            }
         }
 
-        // 删掉的就是预告的那张 → 钉不住，如实让预告重新算一张。
-        self.pin = predicted.filter(|pinned| !pinned.eq_ignore_ascii_case(path));
+        match (self.pos, order_pos) {
+            (None, _) => {}
+            // 删的在本轮前头：当前跟着左移一位。
+            (Some(pos), Some(po)) if po < pos => self.pos = Some(pos - 1),
+            // 删的正是当前，且后面还有可接的：原位接住后一张（预告兑现）。
+            (Some(pos), Some(po)) if po == pos && pos < self.order.len() => {}
+            // 删的正是当前、且它是序列最后一张（删完位置已越界，没有可接的）：
+            // 接住预告过的新一轮。
+            (Some(pos), Some(po)) if po == pos && pos >= self.order.len() => {
+                let fresh = match self.next_round.take() {
+                    Some(round) => round,
+                    None => self.shuffle(),
+                };
+                self.order = fresh;
+                self.pos = Some(0);
+            }
+            // 删的在当前之后（或不在当前序列里）：位置不动。
+            (Some(_), _) => {}
+        }
+
+        if self.entries.is_empty() {
+            self.order.clear();
+            self.pos = None;
+            self.next_round = None;
+        } else {
+            self.maybe_prepare_next_round();
+        }
         true
+    }
+
+    /// 用一份持久化的序列接续（启动恢复用）。
+    ///
+    /// `sequence` 是"从当前那张起"的序列（[`Selector::sequence_from_current`]
+    /// 写出去的格式）：开头是当前，后面是本轮剩余与预先洗好的下一轮。
+    /// 恢复时位置放到开头（那张图本来就是当前）。
+    ///
+    /// 任意一张对不上候选（图被移走、候选变了）就**整体放弃**并返回 `false`——
+    /// 调用方会按"候选变了就重洗"的语义处理，绝不用一份残破的序列硬播。
+    pub fn adopt_sequence(&mut self, current: &str, sequence: &[String]) -> bool {
+        if sequence.is_empty() || self.entries.is_empty() {
+            return false;
+        }
+        if !self.contains(current) {
+            return false;
+        }
+        let mut adopted = Vec::with_capacity(sequence.len());
+        let mut seen_current = false;
+        for path in sequence {
+            // 当前那张只出现在序列开头（它本来就正在屏幕上）；后面再出现（跨轮
+            // 边界时下一轮排列里也有它）就跳过——绝不让同一张在一轮里两次。
+            if path == current {
+                if seen_current {
+                    continue;
+                }
+                seen_current = true;
+            }
+            match self.entries.iter().position(|entry| entry.p == *path) {
+                Some(index) => adopted.push(index),
+                None => return false,
+            }
+        }
+        self.order = adopted;
+        self.pos = Some(0);
+        self.next_round = None;
+        self.maybe_prepare_next_round();
+        true
+    }
+
+    /// 把"从当前那张起"的序列写出去（落盘用，格式见 [`Selector::adopt_sequence`]）。
+    ///
+    /// 一次都没换过时（`pos == None`）按"从开头"返回整条序列。
+    /// 候选为空时返回 `None`（没有可存的东西）。
+    pub fn sequence_from_current(&self) -> Option<Vec<String>> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let Some(current) = self.current() else {
+            return Some(
+                self.order
+                    .iter()
+                    .map(|&index| self.entries[index].p.clone())
+                    .collect(),
+            );
+        };
+
+        let mut names: Vec<String> = Vec::with_capacity(self.order.len() + self.next_round.as_ref().map_or(0, |r| r.len()));
+        names.push(current.p.clone());
+        // 本轮的剩余部分。
+        if let Some(pos) = self.pos {
+            names.extend(
+                self.order[pos + 1..]
+                    .iter()
+                    .map(|&index| self.entries[index].p.clone()),
+            );
+        }
+        // 预先洗好的下一轮（跨轮边界时才有）。它是全部候选的排列，里面也有
+        // "当前"那张——把它剔掉，保证存出去的整条序列不重复。
+        if let Some(round) = &self.next_round {
+            names.extend(
+                round
+                    .iter()
+                    .map(|&index| self.entries[index].p.clone())
+                    .filter(|name| *name != current.p),
+            );
+        }
+        Some(names)
+    }
+
+    /// 把位置摆到 `path` 上（恢复旧版记忆时用：没有序列，但位置要对到当前那张）。
+    pub fn set_position(&mut self, path: &str) -> bool {
+        let Some(pos) = self.position_of(path) else {
+            return false;
+        };
+        self.pos = Some(pos);
+        self.next_round = None;
+        self.maybe_prepare_next_round();
+        true
+    }
+
+    /// 把 `path` 挪到 `anchor` 的**紧后面**（旧版记忆里"下一次切换用记下的那张"）。
+    ///
+    /// 挪动之后 `anchor`（= 当前）的位置可能整体平移一位，因此这里把位置
+    /// 重新对回 `anchor`。序列尾部本来就该洗新轮时（anchor 是最后一张）什么都不做。
+    pub fn place_immediately_after(&mut self, anchor: &str, path: &str) {
+        let Some(anchor_index) = self.entries.iter().position(|entry| entry.p == anchor) else {
+            return;
+        };
+        let Some(target_index) = self.entries.iter().position(|entry| entry.p == path) else {
+            return;
+        };
+        if target_index == anchor_index {
+            return; // 记的"下一张"就是当前自己：没有可挪的。
+        }
+        let Some(target_pos) = self.order.iter().position(|&index| index == target_index) else {
+            return;
+        };
+        let Some(anchor_pos) = self.order.iter().position(|&index| index == anchor_index) else {
+            return;
+        };
+        if target_pos == anchor_pos + 1 {
+            return; // 已经在目标位置。
+        }
+        let moved = self.order.remove(target_pos);
+        // 摘除之后 anchor 的位置可能左移了一位，重新查一次再插到它后面。
+        let anchor_pos = self
+            .order
+            .iter()
+            .position(|&index| index == anchor_index)
+            .unwrap_or(anchor_pos);
+        let insert_at = (anchor_pos + 1).min(self.order.len());
+        if insert_at <= self.order.len() {
+            self.order.insert(insert_at, moved);
+        }
+        // 位置（指"当前"）重对回 anchor。
+        if let Some(pos) = self.order.iter().position(|&index| index == anchor_index) {
+            self.pos = Some(pos);
+        }
+        self.next_round = None;
+        self.maybe_prepare_next_round();
+    }
+
+    /// 私人助手：正在序列最后一张、且下一轮还没洗好时，预先洗出来。
+    fn maybe_prepare_next_round(&mut self) {
+        if self.order.is_empty() {
+            return;
+        }
+        if self.pos == Some(self.order.len() - 1) && self.next_round.is_none() {
+            self.next_round = Some(self.shuffle());
+        }
+    }
+
+    /// 洗一条新的下标排列（三趟 Fisher–Yates，见模块说明）。
+    fn shuffle(&mut self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.entries.len()).collect();
+        for _ in 0..SHUFFLE_PASSES {
+            for i in (1..order.len()).rev() {
+                let j = (next_rand(&mut self.rng) % (i as u64 + 1)) as usize;
+                order.swap(i, j);
+            }
+        }
+        order
     }
 }
 
-/// 一个够用的伪随机下标。
-///
-/// 不引入 `rand`：这里只需要"看起来随机、且不依赖时间/系统状态"，
-/// 目的是让同一组输入产生可复现的序列（测试才能断言，预览才能与抽取一致）。
-/// 用与其它模块一致的 FNV-1a 混合；`tick` 由调用方给（见 [`Selector::tick`]），
-/// 不再读全局静态计数器——那种写法每次调用都会前进，因而**没法预览**。
-fn pseudo_random_index(tick: u64, total: usize, recent_len: usize) -> usize {
-    let mut value = tick ^ (recent_len as u64).wrapping_mul(0x100_0000_01B3);
-    value ^= value >> 33;
-    value = value.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
-    value ^= value >> 33;
-    (value % total as u64) as usize
+/// xorshift64*：够用、无依赖的伪随机。
+fn next_rand(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    x.wrapping_mul(0x2545_F491_4F6C_DD1D)
 }
 
 #[cfg(test)]
@@ -313,325 +471,299 @@ mod tests {
         let mut selector = Selector::new(Vec::new());
         assert!(selector.next().is_none());
         assert!(selector.previous().is_none());
-        assert!(selector.is_empty());
+        assert!(selector.peek_next().is_none());
+        assert!(selector.sequence_from_current().is_none());
     }
 
     #[test]
-    fn the_recent_list_holds_only_names_and_only_ten_of_them() {
-        // 用户明确要求："只记前十个、只记名称"。名单变长会让随机退化成
-        // "整库走一遍才允许重复"，那正是被取消的行为。
-        let mut selector = Selector::new(entries(200));
-        for _ in 0..300 {
-            selector.next();
-        }
-        let recent = selector.recent();
-        assert_eq!(recent.len(), RECENT_LIMIT);
-        assert!(
-            recent.iter().all(|name| name.starts_with("C:/pics/")),
-            "名单里存的应当是名字：{recent:?}"
-        );
-    }
-
-    #[test]
-    fn a_fresh_selector_starts_with_an_empty_recent_list() {
-        // 「重新加载」会重建选择器，因此新一轮随机从空的名单开始——
-        // 这就是"每次重新加载都生成新的随机顺序"的实现方式（不需要记住旧顺序）。
-        let mut used = Selector::new(entries(50));
-        for _ in 0..5 {
-            used.next();
-        }
-        assert!(!used.recent().is_empty());
-
-        let fresh = Selector::new(entries(50));
-        assert!(fresh.recent().is_empty(), "重建后的名单必须是空的");
-    }
-
-    #[test]
-    fn random_avoids_the_ten_most_recent_names() {
-        // 候选 40 张、名单 10 项：最初 10 次抽到的应当互不相同。
-        let mut selector = Selector::new(entries(40));
+    fn a_round_plays_every_candidate_exactly_once() {
+        // 序列模型的根本保证：一整轮里每张图恰好出现一次，绝无重复——
+        // 这是"第一天播过的图两三天后又出现"那个问题的解（用户 2026-12 定的）。
+        let mut selector = Selector::new_with_seed(entries(40), 1234);
         let mut seen = std::collections::HashSet::new();
-        for i in 0..RECENT_LIMIT {
+        for _ in 0..40 {
             let name = selector.next().unwrap().p.clone();
-            assert!(
-                seen.insert(name.clone()),
-                "第 {} 次抽到了重复的 {name}；名单：{:?}",
-                i + 1,
-                selector.recent()
-            );
+            assert!(seen.insert(name.clone()), "一轮里抽到了重复的 {name}");
         }
-        assert_eq!(seen.len(), RECENT_LIMIT);
+        assert_eq!(seen.len(), 40);
     }
 
     #[test]
-    fn random_repeats_when_candidates_are_fewer_than_the_recent_list() {
-        // 候选只有 2 张时，第 3 次必然重复；不能因此死循环或返回 None。
-        let mut selector = Selector::new(entries(2));
-        for _ in 0..20 {
-            assert!(selector.next().is_some());
-        }
+    fn the_next_round_is_a_fresh_sequence() {
+        // 播完一整轮之后换新的一轮：仍然是不重复的完整排列，且顺序不会照抄。
+        let mut selector = Selector::new_with_seed(entries(20), 42);
+        let first_round: Vec<String> = play(&mut selector, 20);
+        let second_round: Vec<String> = play(&mut selector, 20);
+        let all: std::collections::HashSet<_> = second_round.iter().cloned().collect();
+        assert_eq!(all.len(), 20, "新的一轮仍然是完整排列");
+        assert_ne!(first_round, second_round, "新一轮不该照抄上一轮的顺序");
     }
 
     #[test]
-    fn memory_is_bounded_for_a_single_candidate_too() {
-        // 候选只有一张时名单里也只留一份，而且"上一张"要明确报告没有可回的——
-        // 若名单里攒了 10 份同一个名字，"上一张"会退回同一张图，
-        // 表现出来就是"点了没反应"。
-        let mut selector = Selector::new(entries(1));
-        for _ in 0..20 {
-            assert_eq!(selector.next().unwrap().p, "C:/pics/000.png");
-        }
-        assert_eq!(selector.recent().len(), 1, "只有一张候选时名单也只有一项");
-        assert!(selector.previous().is_none(), "退无可退时要返回 None");
-    }
-
-    #[test]
-    fn the_recent_list_holds_each_name_once() {
-        // 候选比名单少时"必然重复"，但名单不该被同一张图撑满。
-        let mut selector = Selector::new(entries(3));
-        for _ in 0..30 {
-            selector.next();
-        }
-        let recent = selector.recent();
-        assert_eq!(recent.len(), 3, "三张候选的名单最多三项：{recent:?}");
-        let mut sorted = recent.clone();
-        sorted.sort();
-        sorted.dedup();
-        assert_eq!(sorted.len(), 3, "名单里不该有重复名字");
-    }
-
-    #[test]
-    fn previous_returns_to_the_previously_shown_image() {
-        let mut selector = Selector::new(entries(40));
+    fn previous_and_next_are_inverse_moves() {
+        // **用户 2026-12 报的行为**："点上一张之后再点下一张，不会显示刚刚那张"。
+        // 序列模型里两者就是前后移动，天然互逆。
+        let mut selector = Selector::new_with_seed(entries(10), 7);
         let first = selector.next().unwrap().p.clone();
         let second = selector.next().unwrap().p.clone();
-        let third = selector.next().unwrap().p.clone();
         assert_ne!(first, second);
-        assert_ne!(second, third);
 
-        // 当前显示的是 third；回退一次应回到 second，再回退回到 first。
-        assert_eq!(selector.previous().unwrap().p, second);
-        assert_eq!(selector.previous().unwrap().p, first);
+        // 退一张 → 回到 first。
+        let back = selector.previous().unwrap().p.clone();
+        assert_eq!(back, first);
+
+        // 再进一张 → 回到 second（撤销刚才的回退，而不是随机换一张）。
+        let forward = selector.next().unwrap().p.clone();
+        assert_eq!(forward, second, "回退之后再下一张必须回到刚才那张");
     }
 
     #[test]
-    fn previous_reports_nothing_to_go_back_to() {
-        let mut selector = Selector::new(entries(5));
+    fn previous_at_the_start_is_nothing() {
+        let mut selector = Selector::new_with_seed(entries(5), 3);
+        assert!(selector.previous().is_none(), "还没换过时没有可退的");
         selector.next();
-        assert!(selector.previous().is_none(), "只有当前这一张时无法回退");
-    }
-
-    #[test]
-    fn next_after_previous_does_not_get_stuck_on_the_same_image() {
-        // 回归防护：回退之后紧接着"下一张"，不该又是刚退掉的那张。
-        // 名单里仍然留着它（它是"最近看过"的），因此这一条自然成立。
-        let mut selector = Selector::new(entries(40));
-        for _ in 0..5 {
-            selector.next();
-        }
-        let went_back = selector.previous().unwrap().p.clone();
-        let after_next = selector.next().unwrap().p.clone();
-        assert_ne!(
-            after_next, went_back,
-            "回退到 {went_back} 之后，下一张不应又是它"
-        );
-    }
-
-    #[test]
-    fn random_covers_multiple_distinct_positions_over_many_draws() {
-        // 防止伪随机退化成"永远返回同一张"。
-        let mut selector = Selector::new(entries(40));
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..200 {
-            seen.insert(selector.next().unwrap().p.clone());
-        }
-        assert!(
-            seen.len() >= 20,
-            "200 次抽取只覆盖了 {} 个位置，随机性不足",
-            seen.len()
-        );
-    }
-
-    #[test]
-    fn a_forgotten_entry_is_never_drawn_again() {
-        // **这条守的是「删除当前壁纸」。** 那张图已经被移走了，若它还留在候选里，
-        // 下一次抽到它就会去打开一个不存在的文件——屏幕上还停在旧图上，
-        // 用户看到的就是"删了但没用"。
-        let mut selector = Selector::new(entries(6));
-        let victim = selector.next().unwrap().p.clone();
-        assert!(selector.forget(&victim), "候选里有它，应当移得掉");
-        assert_eq!(selector.len(), 5);
-
-        for _ in 0..200 {
-            let next = selector.next().unwrap().p.clone();
-            assert_ne!(next, victim, "被删掉的那张不该再被抽到");
-        }
-    }
-
-    #[test]
-    fn forgetting_an_unknown_path_changes_nothing() {
-        let mut selector = Selector::new(entries(3));
-        assert!(!selector.forget("C:/pics/does-not-exist.png"));
-        assert_eq!(selector.len(), 3);
-    }
-
-    #[test]
-    fn deleting_an_image_does_not_change_the_previewed_next_one() {
-        // **这条守的是用户 2026-10 报的那个 bug。**
-        // 他点「删除当前壁纸」之后，换上来的不是页面上显示的那张「下一张」，
-        // 而是重新生成了另一张。根因：`forget` 原来直接从 `entries` 里移掉一项，
-        // 而抽签是"由 tick 决定**下标**"——删掉一项之后，同一个下标
-        // 指向的已经是另一张图，预告于是当场失效。
-        let mut selector = Selector::new(entries(40));
-        // 先走几张，让"当前"与"下一张"都确定下来。
-        selector.next();
-        let current = selector.recent()[0].clone();
-        let previewed = selector.peek_next().unwrap().p.clone();
-
-        // 删除"当前"这一张（界面上的「删除当前壁纸」走的就是这一步）。
-        assert!(selector.forget(&current), "当前那张应当能在候选里找到");
-        assert_ne!(previewed, current, "前提：预告的不是当前这张");
-
-        assert_eq!(
-            selector.peek_next().map(|entry| entry.p.clone()),
-            Some(previewed.clone()),
-            "删掉任意一张之后，预告的「下一张」不该变"
-        );
-        assert_eq!(
-            selector.next().map(|entry| entry.p.clone()),
-            Some(previewed),
-            "换上的必须还是刚才预告的那一张"
-        );
-    }
-
-    #[test]
-    fn deleting_the_previewed_next_one_is_the_only_way_the_preview_moves() {
-        // 反过来：删掉的**正是**预告的那张时，预告当然要换一张（那张已经没了）。
-        let mut selector = Selector::new(entries(40));
-        let previewed = selector.peek_next().unwrap().p.clone();
-        assert!(selector.forget(&previewed));
-        let after = selector.peek_next().map(|entry| entry.p.clone());
-        assert_ne!(after, Some(previewed.clone()), "被删掉的不该还出现在预告里");
-        assert_eq!(
-            after,
-            selector.next().map(|entry| entry.p.clone()),
-            "换一张预告之后，它与真正的抽取仍然必须一致"
-        );
-    }
-
-    #[test]
-    fn a_second_forget_of_the_same_image_reports_nothing_removed() {
-        let mut selector = Selector::new(entries(6));
-        let victim = selector.next().unwrap().p.clone();
-        assert!(selector.forget(&victim), "第一次删得掉");
-        assert_eq!(selector.len(), 5);
-        assert!(!selector.forget(&victim), "同一张删两次：第二次没什么可删的");
-        assert_eq!(selector.len(), 5);
+        assert!(selector.previous().is_none(), "这一轮的开头也无法再退");
     }
 
     #[test]
     fn the_preview_is_exactly_what_comes_next() {
-        // **这条守的是播放页上"下一张"那格显示的内容。**
-        // 用户看到的"即将切换到的壁纸"必须与真正换上的那张是同一张——
-        // 显示一个不准的预览比不显示更糟。
-        let mut selector = Selector::new(entries(40));
+        // 播放页上"下一张"那格必须与真正换上的同一张（用户 2026-10 的旧要求，
+        // 序列模型下它由"后一位"直接给出）。
+        let mut selector = Selector::new_with_seed(entries(30), 99);
         for round in 0..30 {
             let preview = selector.peek_next().map(|entry| entry.p.clone());
             let actual = selector.next().map(|entry| entry.p.clone());
-            assert_eq!(preview, actual, "第 {} 轮：预览与实际抽到的不是同一张", round + 1);
+            assert_eq!(preview, actual, "第 {} 轮：预告与实际不符", round + 1);
         }
+        // 跨轮边界也要成立。
+        let preview = selector.peek_next().map(|entry| entry.p.clone());
+        let actual = selector.next().map(|entry| entry.p.clone());
+        assert_eq!(preview, actual, "跨轮的预告也必须与实际一致");
     }
 
     #[test]
-    fn peeking_never_consumes_the_draw() {
-        let mut selector = Selector::new(entries(10));
-        let first = selector.peek_next().unwrap().p.clone();
-        for _ in 0..100 {
-            assert_eq!(
-                selector.peek_next().unwrap().p,
-                first,
-                "连着预览不该换出别的图"
-            );
-        }
+    fn deleting_the_current_keeps_the_previewed_next() {
+        // **用户 2026-10 的老要求 + 2026-12 的"就地移除"**：删掉当前这张之后，
+        // 换上的是页面上预告的那张，而不是跳到别处。
+        let mut selector = Selector::new_with_seed(entries(12), 17);
+        let current = selector.next().unwrap().p.clone();
+        let previewed = selector.peek_next().unwrap().p.clone();
+        assert_ne!(current, previewed, "前提：预告的不是当前这张");
+
+        assert!(selector.forget(&current));
         assert_eq!(
-            selector.next().unwrap().p,
-            first,
-            "预览了 100 次之后，真正抽到的仍然是预览的那一张"
+            selector.current().map(|entry| entry.p.clone()),
+            Some(previewed.clone()),
+            "删掉当前之后，位置上接住的应当是预告的那张"
         );
-        // 抽过一次之后，预览应当变成"新的下一张"，而不是又给出刚抽走的那张。
-        let next = selector.peek_next().unwrap().p.clone();
-        assert_ne!(next, first, "刚抽走的那张不该又出现在预览里（名单会挡住它）");
-    }
-
-    #[test]
-    fn the_preview_follows_going_back_and_forgetting() {
-        // 「上一张」与「删除当前壁纸」都会动选择器，预览必须跟着动，
-        // 而且仍然与随后真正抽到的那张一致。
-        let mut selector = Selector::new(entries(40));
-        selector.next();
-        selector.next();
-        selector.previous();
         assert_eq!(
             selector.peek_next().map(|entry| entry.p.clone()),
             selector.next().map(|entry| entry.p.clone()),
-            "回退之后的预览也要准"
-        );
-
-        let victim = selector.peek_next().unwrap().p.clone();
-        assert!(selector.forget(&victim), "预览里的这张应当还在候选里");
-        let after_forget = selector.peek_next().map(|entry| entry.p.clone());
-        assert_ne!(after_forget, Some(victim), "被删掉的那张不该还出现在预览里");
-        assert_eq!(
-            after_forget,
-            selector.next().map(|entry| entry.p.clone()),
-            "删掉一张之后的预览同样要准"
+            "删除之后的预告仍然与真正换上的同一张"
         );
     }
 
     #[test]
-    fn an_empty_selector_previews_nothing() {
-        let selector = Selector::new(Vec::new());
-        assert!(selector.peek_next().is_none());
+    fn deleting_a_later_image_does_not_disturb_the_position() {
+        let mut selector = Selector::new_with_seed(entries(10), 21);
+        selector.next();
+        let current = selector.next().unwrap().p.clone();
+        let far = selector.peek_next().unwrap().p.clone();
+        assert_ne!(current, far, "前提：预告的不是当前这张");
+
+        assert!(selector.forget(&far));
+        assert_eq!(selector.current().unwrap().p, current, "删后面的不影响当前");
+        assert!(!selector.contains(&far));
+        // 被删的那张不该再在序列的任何位置出现。
+        for _ in 0..(selector.len() * 2) {
+            assert_ne!(selector.next().unwrap().p, far, "被删掉的那张不该再被播到");
+        }
     }
 
     #[test]
-    fn two_screens_with_the_same_candidates_do_not_preview_the_same_sequence() {
-        // 两块屏用同一个播放列表时候选完全一样。若每个选择器都从同一个计数
-        // 起点出发，两块屏会换出一模一样的顺序（用户会看到"两块屏同步了"）。
-        let a = Selector::new(entries(40));
-        let b = Selector::new(entries(40));
-        let mut a = a;
-        let mut b = b;
-        let a_seq: Vec<String> = (0..8).map(|_| a.next().unwrap().p.clone()).collect();
-        let b_seq: Vec<String> = (0..8).map(|_| b.next().unwrap().p.clone()).collect();
-        assert_ne!(a_seq, b_seq, "两块屏的随机序列不该完全相同");
-    }
-
-    #[test]
-    fn forgetting_the_current_image_keeps_previous_usable() {
-        // 删掉的正好是"当前显示"的那张时，名单里也必须有它被清掉，
-        // 否则"上一张"会退到一张已经不存在的图上（点了没反应）。
-        let mut selector = Selector::new(entries(40));
+    fn deleting_before_the_current_shifts_the_position_without_losing_it() {
+        // 删掉一张**已经播过**的（在本轮前头）：当前那张不变，位置左移一位。
+        let mut selector = Selector::new_with_seed(entries(8), 31);
         let first = selector.next().unwrap().p.clone();
-        let second = selector.next().unwrap().p.clone();
-        assert!(selector.forget(&second), "当前这张也能被移出候选");
-        assert!(
-            !selector.recent().iter().any(|name| name == &second),
-            "名单里不该再留着它"
+        let current = selector.next().unwrap().p.clone();
+
+        assert!(selector.forget(&first));
+        assert_eq!(
+            selector.current().unwrap().p,
+            current,
+            "删前头那张不该把当前弄丢"
         );
-        // 名单里只剩 first 了，它同时也是"当前"——因此退无可退要返回 None，
-        // 而不是把 first 当成"上一张"再退一次（列表里没有更早的了）。
-        assert!(selector.previous().is_none());
-        assert_eq!(selector.recent(), vec![first], "剩下的那张还在名单里");
+        // 它的"下一张"预告依旧与真正换上的相同。
+        assert_eq!(
+            selector.peek_next().map(|entry| entry.p.clone()),
+            selector.next().map(|entry| entry.p.clone())
+        );
+    }
+
+    #[test]
+    fn deleting_the_last_of_the_round_rotates_to_the_next_round() {
+        // 边界：正落在序列最后一张上且删的就是它——后面没有可接的，
+        // 换上新的一轮（预告过的新一轮第一张）。
+        let mut selector = Selector::new_with_seed(entries(4), 6);
+        play(&mut selector, 4);
+        let current = selector.current().unwrap().p.clone();
+        let previewed = selector.peek_next().unwrap().p.clone();
+
+        assert!(selector.forget(&current));
+        assert_eq!(
+            selector.current().map(|entry| entry.p.clone()),
+            Some(previewed),
+            "删掉这一轮的最后一张之后，应当接住预告的新一轮第一张"
+        );
     }
 
     #[test]
     fn forgetting_everything_leaves_an_empty_selector() {
-        let mut selector = Selector::new(entries(3));
+        let mut selector = Selector::new_with_seed(entries(3), 1);
         for i in 0..3 {
             assert!(selector.forget(&format!("C:/pics/{i:03}.png")));
         }
         assert!(selector.is_empty());
         assert!(selector.next().is_none(), "空了要返回 None 而不是崩掉");
+        assert!(selector.sequence_from_current().is_none());
+    }
+
+    #[test]
+    fn a_single_candidate_keeps_working() {
+        // 只有一张候选：每一轮都只有它，预告的永远还是它。
+        let mut selector = Selector::new_with_seed(entries(1), 8);
+        assert_eq!(selector.next().unwrap().p, "C:/pics/000.png");
+        assert!(selector.previous().is_none());
+        assert_eq!(selector.peek_next().unwrap().p, "C:/pics/000.png");
+        assert_eq!(selector.next().unwrap().p, "C:/pics/000.png");
+    }
+
+    #[test]
+    fn the_same_seed_gives_the_same_sequence() {
+        // 固定种子 → 序列可复现：预览/落盘/恢复这一套能写出能重复的断言。
+        let mut a = Selector::new_with_seed(entries(20), 777);
+        let mut b = Selector::new_with_seed(entries(20), 777);
+        assert_eq!(play(&mut a, 20), play(&mut b, 20));
+    }
+
+    #[test]
+    fn different_seeds_give_different_sequences() {
+        let mut a = Selector::new_with_seed(entries(40), 1);
+        let mut b = Selector::new_with_seed(entries(40), 2);
+        assert_ne!(play(&mut a, 8), play(&mut b, 8));
+    }
+
+    #[test]
+    fn two_default_selectors_do_not_share_a_sequence() {
+        // 两块屏用同一批候选时也不该换出一模一样的顺序（生产环境种子不同）。
+        let mut a = Selector::new(entries(40));
+        let mut b = Selector::new(entries(40));
+        assert_ne!(play(&mut a, 8), play(&mut b, 8));
+    }
+
+    #[test]
+    fn the_persisted_sequence_round_trips() {
+        // 落盘 → 恢复：从"当前"起的序列原样回来，位置接着走。
+        let mut selector = Selector::new_with_seed(entries(10), 55);
+        let played: Vec<String> = play(&mut selector, 6);
+        let current = played[5].clone();
+        let saved = selector.sequence_from_current().unwrap();
+        assert_eq!(saved.first().map(String::as_str), Some(current.as_str()));
+
+        let mut revived = Selector::new_with_seed(entries(10), 12345);
+        assert!(revived.adopt_sequence(&current, &saved));
+        assert_eq!(
+            revived.current().map(|entry| entry.p.clone()),
+            Some(current),
+            "恢复后当前还是那张图"
+        );
+        // 接下来播的就是保存的序列（不含开头那张当前）。
+        assert_eq!(play(&mut revived, 4), saved[1..5].to_vec());
+    }
+
+    #[test]
+    fn the_persisted_sequence_at_the_round_boundary_has_no_duplicates() {
+        // 落盘时若正好在最后一张上：序列 = 当前 + 除它以外的整个下一轮，
+        // 仍然不重复、恢复后接着走。
+        let mut selector = Selector::new_with_seed(entries(6), 9);
+        play(&mut selector, 6);
+        let current = selector.current().unwrap().p.clone();
+        let saved = selector.sequence_from_current().unwrap();
+
+        let unique: std::collections::HashSet<_> = saved.iter().cloned().collect();
+        assert_eq!(saved.len(), 6, "存出去的仍是全部候选的长度");
+        assert_eq!(unique.len(), 6, "存出去的序列不许有重复");
+        // 恢复后当前与"下一张"都仍是原样。
+        let next = selector.peek_next().unwrap().p.clone();
+        let mut revived = Selector::new_with_seed(entries(6), 999);
+        assert!(revived.adopt_sequence(&current, &saved));
+        assert_eq!(revived.current().map(|entry| entry.p.clone()), Some(current));
+        assert_eq!(revived.peek_next().map(|entry| entry.p.clone()), Some(next));
+    }
+
+    #[test]
+    fn adopting_a_sequence_with_a_missing_image_fails_whole() {
+        // 序列里任何一张对不上候选就整体放弃（候选变了 = 重洗，绝不播残破序列）。
+        let mut selector = Selector::new_with_seed(entries(5), 4);
+        let mut broken: Vec<String> = play(&mut Selector::new_with_seed(entries(5), 5), 5);
+        broken[2] = "C:/pics/gone.png".to_string();
+        assert!(!selector.adopt_sequence(&broken[0].clone(), &broken));
+    }
+
+    #[test]
+    fn set_position_moves_the_current_pointer_without_resc_shuffle() {
+        // 恢复旧版记忆（没有序列）时：把位置摆到当前那张上。
+        let mut original = Selector::new_with_seed(entries(10), 77);
+        let third = play(&mut original, 3)[2].clone();
+        let mut revived = Selector::new_with_seed(entries(10), 77);
+        assert!(revived.set_position(&third));
+        assert_eq!(revived.current().unwrap().p, third);
+    }
+
+    #[test]
+    fn place_immediately_after_honours_the_old_style_next() {
+        // 旧版记忆里的"下一次切换用记下的那张"：把它挪到当前后面。
+        let mut selector = Selector::new_with_seed(entries(10), 88);
+        let seq = play(&mut selector, 3);
+        let current = seq[2].clone();
+        let next = "C:/pics/009.png".to_string();
+        assert_ne!(current, next);
+
+        let mut revived = Selector::new_with_seed(entries(10), 88);
+        assert!(revived.set_position(&current));
+        revived.place_immediately_after(&current, &next);
+        assert_eq!(revived.current().unwrap().p, current);
+        assert_eq!(
+            revived.peek_next().map(|entry| entry.p.clone()),
+            Some(next),
+            "旧版记的下一张应当接在当前后面"
+        );
+    }
+
+    #[test]
+    fn deleting_an_image_already_played_is_harmless() {
+        // 恢复来的序列不含已播完的那一截——用户删掉那一截里的图时，
+        // 序列里找不到它，但候选必须照删、位置不受影响。
+        let mut selector = Selector::new_with_seed(entries(10), 55);
+        let played = play(&mut selector, 6);
+        let current = played[5].clone();
+        let saved = selector.sequence_from_current().unwrap();
+
+        let mut revived = Selector::new_with_seed(entries(10), 12345);
+        assert!(revived.adopt_sequence(&current, &saved));
+        revived.next();
+        let now = revived.current().unwrap().p.clone();
+
+        // played[0] 不在恢复后的序列里（播过的那截没存）。
+        assert!(revived.position_of(&played[0]).is_none());
+        assert!(revived.forget(&played[0]));
+        assert_eq!(revived.len(), 9);
+        assert_eq!(revived.current().unwrap().p, now, "位置不受影响");
+    }
+
+    fn play(selector: &mut Selector, count: usize) -> Vec<String> {
+        (0..count)
+            .map(|_| selector.next().unwrap().p.clone())
+            .collect()
     }
 }

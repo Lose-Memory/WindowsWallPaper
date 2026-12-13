@@ -102,6 +102,8 @@ const settingsInfo = {
     trayClickAction: "open-window",
     // 「清理程序目录」那张卡片展开着（用户要求默认展开，见 `CleanupCard`）。
     cleanupExpanded: true,
+    // 回收站数量上限（0 = 不限制）。真机上由用户在回收站页设置。
+    trashLimit: 0,
   },
   monitors: {
     "\\\\.\\DISPLAY1": {
@@ -314,6 +316,12 @@ const OVERSIZED_MESSAGE = "这张图太大（12000×8000），为了不占满内
 const nextScreenCalls: string[] = [];
 
 /**
+ * `playback_previous_screen` 被调用过几次、每次是哪块屏（判据 11 读它）。
+ * 1.16.0 起每屏一对「上一张 / 下一张」按钮，与 `nextScreenCalls` 同一种用法。
+ */
+const prevScreenCalls: string[] = [];
+
+/**
  * 点 NSFW 按钮时前端到底调用了**哪个命令名**（判据 10 读它）。
  *
  * ## 为什么要专门记这个（1.13.0 的第一次交付就栽在这里）
@@ -381,7 +389,7 @@ const fake: Record<string, unknown> = {
   startup_info: {
     // 假后端里唯一一处版本号：跟着 package.json 走，否则截图左下角
     // 会写着一个早就过去的版本，看图的人会以为自检跑的是旧构建。
-    version: "1.15.0",
+    version: "1.16.0",
     build: "2026-10-16",
     root: settingsInfo.dataRoot,
     rootSource: "program-dir",
@@ -486,6 +494,10 @@ window.__TAURI_INTERNALS__ = {
       if (typeof patch.cleanupExpanded === "boolean") {
         settingsInfo.general.cleanupExpanded = patch.cleanupExpanded;
       }
+      // 回收站数量上限：回收站页输入框失焦时整个 patch 只有这一项，原样合并。
+      if (typeof patch.trashLimit === "number") {
+        settingsInfo.general.trashLimit = patch.trashLimit;
+      }
       // ⚠️ **必须回一个新对象**（真后端每次都是从内存里的设置现拼一份）。
       // 回同一个引用的话，`setSettings(同一个对象)` 会让 React 认为状态没变、
       // 直接跳过重渲染——界面上那次切换就"看着没生效"，而其实已经写回设置了。
@@ -506,6 +518,12 @@ window.__TAURI_INTERNALS__ = {
     if (cmd === "playback_next_screen") {
       const monitorName = String(args?.monitorName ?? "");
       nextScreenCalls.push(monitorName);
+      return true;
+    }
+    // 1.16.0：每屏「上一张」按钮的接线（判据 11）。
+    if (cmd === "playback_previous_screen") {
+      const monitorName = String(args?.monitorName ?? "");
+      prevScreenCalls.push(monitorName);
       return true;
     }
     // 「点预览图 = 复制路径」的接线：把收到的文本记下来，
@@ -673,6 +691,7 @@ const clickNav = () => {
   if (params.get("dragtest")) window.setTimeout(() => dragTest(params.get("dragtest")), 250);
   if (params.get("deletetest") === "1") window.setTimeout(deleteTest, 250);
   if (params.get("nextprobe") === "1") window.setTimeout(nextTest, 900);
+  if (params.get("screenprobe") === "1") window.setTimeout(screenButtonsTest, 900);
   if (params.get("copyprobe") === "1") window.setTimeout(copyTest, 900);
   if (params.get("toastprobe") === "1") window.setTimeout(toastPopTest, 1200);
   if (params.get("trashprobe") === "1") window.setTimeout(trashProbe, 900);
@@ -1447,6 +1466,52 @@ function nextTest() {
         `NEXT_REVEAL_OK=${revealFileCalls.length === 1 && revealFileCalls[0] === expectedNext} ` +
         `NEXT_REVEAL_NO_SWITCH=${nextScreenCalls.length === callsAtStart + 1} ` +
         `NEXT_REVEAL_TOAST=${revealToast} NEXT_TOAST=${toast}`;
+      document.body.appendChild(line);
+    }, 400);
+  }, 400);
+}
+
+/**
+ * `?screenprobe=1`：播放页**每屏一对「上一张 / 下一张」按钮**（1.16.0 新增）。
+ *
+ * 验的是（用户 2026-12 的要求："为每块屏幕新增一个独立的上一张和下一张按钮……
+ * 保留这个同时更改两个屏幕的，并为每个屏幕各自新增一对只控制该屏幕的按钮"）：
+ *
+ * - 每块屏各有一个上一张、一个下一张（`PSCREEN_PREV_BUTTONS` / `PSCREEN_NEXT_BUTTONS`），
+ *   全局的那对仍然在顶部（`PSCREEN_GLOBAL_PREV` / `PSCREEN_GLOBAL_NEXT`）；
+ * - 点第一块屏的上一张 → 调 `playback_previous_screen` 且**只带这块屏的显示器名**；
+ * - 点第一块屏的下一张 → 调 `playback_next_screen` 且只带这块屏（`PSCREEN_*`）。
+ *
+ * 按钮**按文字找**，不按下标：文字是用户看得见的东西（与 `nextTest` 同一套理由）。
+ */
+function screenButtonsTest() {
+  // 全局与每屏的按钮在 DOM 里都是 `.wwp-btn`，因此按按钮文字分辨，
+  // 再用 `.wwp-screen-actions` 兜一层确定"这是每屏那一排"。
+  const allButtons = Array.from(document.querySelectorAll<HTMLElement>(".wwp-screen-actions button"));
+  const perScreenPrev = allButtons.filter((b) => (b.textContent ?? "").includes("上一张"));
+  const perScreenNext = allButtons.filter((b) => (b.textContent ?? "").includes("下一张"));
+  const controlButtons = Array.from(document.querySelectorAll<HTMLElement>(".wwp-control-row button"));
+  const globalPrev = controlButtons.some((b) => (b.textContent ?? "").includes("上一张"));
+  const globalNext = controlButtons.some((b) => (b.textContent ?? "").includes("下一张"));
+
+  const firstCard = perScreenPrev[0]?.closest<HTMLElement>(".wwp-card") ?? null;
+  const firstMonitor =
+    firstCard?.querySelector<HTMLElement>(".wwp-shot-grid")?.dataset.monitor ?? "-";
+  const callsAtStart = { next: nextScreenCalls.length, prev: prevScreenCalls.length };
+
+  // 先点上一张，再点下一张：两个命令名都要验到，且都只带这一块屏。
+  perScreenPrev[0]?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  window.setTimeout(() => {
+    perScreenNext[0]?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    window.setTimeout(() => {
+      const line = document.createElement("pre");
+      line.id = "screenprobe";
+      line.textContent =
+        `PSCREEN_PREV_BUTTONS=${perScreenPrev.length} PSCREEN_NEXT_BUTTONS=${perScreenNext.length} ` +
+        `PSCREEN_GLOBAL_PREV=${globalPrev} PSCREEN_GLOBAL_NEXT=${globalNext} ` +
+        `PSCREEN_MONITOR=${firstMonitor} ` +
+        `PSCREEN_PREV_CALL=${prevScreenCalls.length === callsAtStart.prev + 1 && prevScreenCalls[0] === firstMonitor} ` +
+        `PSCREEN_NEXT_CALL=${nextScreenCalls.length === callsAtStart.next + 1 && nextScreenCalls[nextScreenCalls.length - 1] === firstMonitor}`;
       document.body.appendChild(line);
     }, 400);
   }, 400);

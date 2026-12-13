@@ -383,6 +383,7 @@ fn main() {
             commands::playback_control,
             commands::playback_screen_pause,
             commands::playback_next_screen,
+            commands::playback_previous_screen,
             commands::playback_nsfw,
             commands::playback_delete_current,
             commands::trash_info,

@@ -114,6 +114,11 @@ export interface GeneralView {
    * 用户在界面上折叠一次就记下来，下次进设置页照旧收着。
    */
   cleanupExpanded: boolean;
+  /**
+   * 软件回收站保留的条目上限；0 = 不限制。
+   * 超过上限后，新放进一张就把最早进入的一条送进系统回收站（仍可还原）。
+   */
+  trashLimit: number;
   /** 单击托盘图标做什么：`open-window` 或 `next-wallpaper`（后者双击打开主界面）。 */
   trayClickAction: string;
   // 后端的 [general] 里还有 interval_seconds / fit_mode / volume_percent /
@@ -470,6 +475,8 @@ export interface SettingsPatch {
   switchPlaylistsHotkey?: string;
   /** 「清理程序目录」那张卡片展开还是折叠（纯界面偏好，记在设置里）。 */
   cleanupExpanded?: boolean;
+  /** 软件回收站保留的条目上限；0 = 不限制。 */
+  trashLimit?: number;
   /** 单击托盘图标做什么：`open-window` | `next-wallpaper`。 */
   trayClickAction?: string;
   monitors?: Record<string, MonitorPatch>;
@@ -692,6 +699,14 @@ export const api = {
    */
   playbackNextScreen: (monitorName: string) =>
     invoke<boolean>("playback_next_screen", { monitorName }),
+  /**
+   * 单独把某一块屏退回上一张，**另一块屏不动**（1.16.0 新命令）。
+   *
+   * 播放页每屏卡片上一对「上一张 / 下一张」按钮里的上一张走这条。
+   * 与 `playbackNextScreen` 对称；返回 false 表示找不到这块屏。
+   */
+  playbackPreviousScreen: (monitorName: string) =>
+    invoke<boolean>("playback_previous_screen", { monitorName }),
   /**
    * NSFW 模式按钮：进入/退出。与全局快捷键走同一段后端逻辑。
    *

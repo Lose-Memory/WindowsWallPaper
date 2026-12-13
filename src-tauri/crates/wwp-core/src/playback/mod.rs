@@ -75,6 +75,17 @@ pub struct ScreenPlan {
     ///
     /// 它优先于播放列表：设了它，这块屏就只显示这一张图。
     pub single_image: Option<std::path::PathBuf>,
+    /// 这块屏长宽比筛选的下限（半开区间的下限，含）。
+    ///
+    /// ## 为什么筛选之后还要留着它的边界值
+    ///
+    /// 候选已经在建计划时筛过了，但 1.16.0 的「编辑检测」要在运行中重新判断
+    /// "这张图**编辑之后**还符合这块屏吗"（用户选定的判据：用每块屏设置的长宽比
+    /// 上下限）。那时读不到旧的候选条目（尺寸已经变了），只能拿新的宽高对着
+    /// 这两个边界算。因此边界值得与计划一起保存。
+    pub aspect_min: Option<f64>,
+    /// 这块屏长宽比筛选的上限（半开区间的上限，不含）。
+    pub aspect_max: Option<f64>,
 }
 
 impl ScreenPlan {
@@ -184,7 +195,13 @@ pub struct ScreenState {
 /// 只管**路径**，不记剩余时间：重启后倒计时按配置的间隔从头算，这是用户
 /// 明确要的行为（"不保存剩余播放时间"）。
 ///
-/// 两个字段都可能为 `None`：还没换过纸（`current`）、候选为空（`next`）。
+/// 2026-12 起这条记忆升级成"**整条播放序列**"（用户把随机模型改成固定序列，
+/// 见 `select.rs` 的模块说明）：`order` 存"从当前那张起"的完整序列，
+/// `plan_fingerprint` 是生成它时的候选指纹——启动时两者都对得上才接续，
+/// 对不上（候选变了）就按用户选定的语义重新洗牌。
+///
+/// `current` 可能为 `None`（还没换过纸）；旧版文件没有 `order` 与
+/// `plan_fingerprint`（`None`），那时退回"恢复当前 + 不重抽下一张"的旧语义。
 /// 文件还在不在**不在这里判断**——引擎看不见真实文件系统（测试用的候选路径
 /// 本来就是假的），存在性检查由外壳负责，见 [`Playback::restore_memory`]。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +210,12 @@ pub struct ScreenMemory {
     pub monitor_name: String,
     pub current: Option<String>,
     pub next: Option<String>,
+    /// "从当前那张起"的完整播放序列（2026-12 的固定序列模型起）。
+    #[serde(default)]
+    pub order: Option<Vec<String>>,
+    /// 生成这份序列时的候选指纹（`ScreenPlan::fingerprint`）。
+    #[serde(default)]
+    pub plan_fingerprint: Option<String>,
 }
 
 /// 换纸通知：外壳收到后负责真正调用系统接口。
@@ -250,6 +273,14 @@ enum Direction {
     ///
     /// 它不抽签：只是一次"把这张放回去"的动作。
     Remember,
+    /// 「删除当前壁纸」的后半截：删除已把当前那张从序列里**就地移除**、
+    /// 位置接在它的后一张（旧预告）上，这里把那一张设上去——**不前进位置**，
+    /// 因为前进会跳过那张预告（用户 2026-12 的固定序列模型之后的行为）。
+    Current,
+    /// 用户**编辑了正在播放的那张图**（1.16.0 的检测）：同一路径重新解码
+    /// 设上去。同样不动序列位置、也不计入"已切换几次"——它还是那张图，
+    /// 只是像素变新了。
+    Refresh,
 }
 
 /// 所有屏的播放状态。
@@ -478,19 +509,26 @@ impl ScreenRuntime {
     ///   "固定单图按现有行为处理"）；
     /// - `current` **必须还在候选里**才认：用户可能已经把那张图挪出图库、
     ///   改了筛选条件，那样恢复它只会让屏幕停在一张不该再出现的图上，
-    ///   此时如实返回 `false`，让外壳按现有候选规则重新选；
-    /// - `next` 单独判断：它不在候选里就不钉，但**不因此否定整条记忆**——
-    ///   当前那张仍然值得恢复。
+    ///   此时如实返回 `false`，让外壳按现有候选规则重新选。
     ///
-    /// 因此 `can_restore` 说的是"**当前那张**能不能放回去"，而不是"记忆完不完整"。
+    /// ## 序列怎么接（2026-12 的固定序列模型）
+    ///
+    /// - **指纹对得上**（候选没变）且序列完整：整条接上（`Selector::adopt_sequence`），
+    ///   从当前那张接着往下播——这是"重启后接着上次的列表"的正常路径；
+    /// - **指纹对不上**（用户选定：候选变了就重洗）或序列里有图已经不在了：
+    ///   序列作废，位置摆在这张图在**新洗**序列里的位置（新序列在建屏时已经
+    ///   洗好）——"重洗"自然发生；
+    /// - 旧版记忆（没有序列）：位置摆到当前那张；`next` 还在候选时把它挪到
+    ///   当前后面（"第一次切换用记下的那张"的旧承诺）。
+    ///
     /// 调用方（外壳）已经先查过文件还在不在，这里只管候选成员资格。
     ///
     /// 恢复成功时倒计时按配置间隔**从头算**（用户明确要求不保存剩余时间）。
-    fn restore_memory(&self, current: Option<&str>, next: Option<&str>) -> bool {
+    fn restore_memory(&self, memory: &ScreenMemory) -> bool {
         if self.plan.is_static_image() {
             return false;
         }
-        let Some(current) = current else {
+        let Some(current) = memory.current.as_deref() else {
             return false;
         };
 
@@ -498,10 +536,26 @@ impl ScreenRuntime {
         if !selector.contains(current) {
             return false;
         }
-        // 预告的那张也必须在候选里才钉得住；不在就让它照常随机（此处不报错）。
-        if let Some(next) = next.filter(|path| selector.contains(path)) {
-            selector.pin(next);
-        }        drop(selector);
+
+        let fingerprint_matches = memory.plan_fingerprint.as_deref()
+            == Some(self.plan.fingerprint().as_str());
+        let adopted = if fingerprint_matches {
+            memory
+                .order
+                .as_deref()
+                .map(|sequence| selector.adopt_sequence(current, sequence))
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if !adopted {
+            // 候选变了 / 旧版记忆：位置摆到当前那张；旧版记忆的 `next` 挪到它后面。
+            selector.set_position(current);
+            if let Some(next) = memory.next.as_deref().filter(|path| selector.contains(path)) {
+                selector.place_immediately_after(current, next);
+            }
+        }
+        drop(selector);
 
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -513,9 +567,16 @@ impl ScreenRuntime {
         *self.remember.lock().unwrap_or_else(|e| e.into_inner()) = Some(current.to_string());
         self.reset_due(Instant::now());
         log::info!(
-            "恢复上次的壁纸 {} -> {}",
+            "恢复上次的壁纸 {} -> {}{}",
             self.plan.monitor_name,
-            current
+            current,
+            if adopted {
+                "（并接上上次的播放序列）"
+            } else if fingerprint_matches {
+                "（序列已损坏，重新洗牌）"
+            } else {
+                "（候选已变化，重新洗牌）"
+            }
         );
         true
     }
@@ -760,7 +821,7 @@ impl Playback {
             let Some(screen) = self.find(&recorded.monitor_name) else {
                 continue;
             };
-            if screen.restore_memory(recorded.current.as_deref(), recorded.next.as_deref()) {
+            if screen.restore_memory(recorded) {
                 restored.push(screen.plan.monitor_name.clone());
             }
         }
@@ -1032,6 +1093,32 @@ impl Playback {
         self.find(monitor_name)?.current()
     }
 
+    /// 收一份"退出时要落盘"的记忆：每块屏的当前图、预告与**从当前起的整条序列**
+    /// （加生成时的候选指纹）。
+    ///
+    /// ## 为什么在引擎里算而不是在外壳拼
+    ///
+    /// 序列只存在选择器里，而进度（当前是哪张）也只有选择器知道。
+    /// 外壳每轮循环调它一次、内容没变就不写盘（由调用方比对）。
+    pub fn memory(&self) -> Vec<ScreenMemory> {
+        self.screens
+            .iter()
+            .filter_map(|screen| {
+                let current = screen.current()?;
+                // 选择器锁里一次把"预告"与"序列"都取出来（`peek_next` 自己也会
+                // 拿同一把锁，分开调会自锁）。
+                let selector = screen.selector.lock().unwrap_or_else(|e| e.into_inner());
+                Some(ScreenMemory {
+                    monitor_name: screen.plan.monitor_name.clone(),
+                    current: Some(current),
+                    next: selector.peek_next().map(|entry| entry.p.clone()),
+                    order: selector.sequence_from_current(),
+                    plan_fingerprint: Some(screen.plan.fingerprint()),
+                })
+            })
+            .collect()
+    }
+
     /// 把一张图移出某块屏的候选（用户把它删掉了）。
     ///
     /// 返回是否真的移掉了（那张图本来就不在这块屏的候选里时为 `false`）。
@@ -1073,6 +1160,67 @@ impl Playback {
         let outcome = advance(screen, sink, Direction::Backward, None);
         screen.reset_due(Instant::now());
         outcome
+    }
+
+    /// 「删除当前壁纸」的后半截：删除已把当前那张从序列里就地移除（位置接在它
+    /// 的后一张、也就是旧预告上），这里把那一张设上去——**不前进位置**。
+    ///
+    /// 它与 [`Playback::next_on`] 的区别只在于不动序列的位置：前进会跳过那张
+    /// 预告（用户 2026-12 的固定序列模型之后由 `forget` 保证，这里负责兑现）。
+    pub fn apply_current(&self, monitor_name: &str, sink: &Arc<dyn WallpaperSink>) -> ControlOutcome {
+        let Some(screen) = self.find(monitor_name) else {
+            return ControlOutcome::UnknownScreen;
+        };
+        if screen.plan.is_static_image() {
+            return ControlOutcome::FixedImage;
+        }
+        let outcome = advance(screen, sink, Direction::Current, None);
+        screen.reset_due(Instant::now());
+        outcome
+    }
+
+    /// **用户编辑了正在播放的那张图**（文件变了、探测到新尺寸）之后走这里：
+    ///
+    /// - 新尺寸还落在这块屏的长宽比筛选区间里（用户 2026-12 选定的判据：
+    ///   用每块屏设置的上下限）→ 把**同一张**重新解码设上去（[`Direction::Refresh`]，
+    ///   序列位置不动、不算切换），倒计时重新起算；
+    /// - 落不进区间（例如横图被裁成了竖图）→ 走正常「下一张」，序列前进一位。
+    ///
+    /// 尺寸由调用方（外壳）探测后传入——那一刻索引里的旧宽高已经不可信，
+    /// 而"读文件头部拿尺寸"（`library::probe`）是外壳的职责分层里最顺手的位置；
+    /// 判定本身必须是纯函数，因此在这里做、在这里测。
+    pub fn refresh_edited(
+        &self,
+        monitor_name: &str,
+        width: u32,
+        height: u32,
+        sink: &Arc<dyn WallpaperSink>,
+    ) -> ControlOutcome {
+        let Some(screen) = self.find(monitor_name) else {
+            return ControlOutcome::UnknownScreen;
+        };
+        if screen.plan.is_static_image() {
+            return ControlOutcome::FixedImage;
+        }
+        let still_fits = crate::engine::aspect_within_bounds(
+            width,
+            height,
+            screen.plan.aspect_min,
+            screen.plan.aspect_max,
+        );
+        if still_fits {
+            let outcome = advance(screen, sink, Direction::Refresh, None);
+            screen.reset_due(Instant::now());
+            outcome
+        } else {
+            log::info!(
+                "{}：编辑后的 {}x{} 不再符合本屏长宽比筛选，切到序列下一张",
+                monitor_name,
+                width,
+                height
+            );
+            self.next_on(monitor_name, sink)
+        }
     }
 
     /// 立即在所有屏上各换一张（并行等齐）。
@@ -1159,8 +1307,8 @@ fn advance(
     }
 
     let entry = {
-        // 恢复记忆时不碰抽签状态：`tick` 与"最近看过"名单都保持原样，
-        // 因此紧接其后的那次自动切换仍然落在记下的那张上（`selector.pin` 定的）。
+        // 恢复记忆时不碰序列状态：`pos` 在恢复时已经对到当前那张上，
+        // 因此这里只是"把这张放回去"，紧接其后的那次自动切换自然落在一张后头。
         if let Some(remembered) = remember {
             runtime
                 .selector
@@ -1174,21 +1322,25 @@ fn advance(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             match direction {
+                // `Direction::Forward` 前进一位；`Current` / `Refresh` 不前进——
+                // 删除当前壁纸时位置已经落在旧预告上；编辑刷新更是同一张图。
                 Direction::Forward => selector.next().cloned(),
                 Direction::Backward => selector.previous().cloned(),
+                Direction::Current | Direction::Refresh => selector.current().cloned(),
                 Direction::Static | Direction::Remember => unreachable!("上面已经分流"),
             }
         }
     };
     let Some(entry) = entry else {
-        // 随机模式在历史不足时会走到这里（"上一张"没有可回退的目标）。
-        // 这是一种正常状态，不是错误，因此单独报告而不是算作失败。
+        // 没有可换的（"上一张"退无可退、删除后候选已空……）。
+        // 这是正常状态，不是错误，因此单独报告而不是算作失败。
         return match direction {
             Direction::Backward => ControlOutcome::NoHistory,
             // 恢复的那张已经被移出候选（用户删掉了它），或这块屏根本没有候选：
             // 两种都按现有规则重新选，而不是让这块屏空着——与"文件已不存在时
             // 重新选择"是同一条要求。
-            Direction::Forward | Direction::Remember => ControlOutcome::NoCandidates,
+            Direction::Forward | Direction::Remember | Direction::Current
+            | Direction::Refresh => ControlOutcome::NoCandidates,
             Direction::Static => unreachable!("固定单图在上面已经分流"),
         };
     };
@@ -1199,8 +1351,9 @@ fn advance(
         Ok(millis) => {
             let mut state = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
             state.current = Some(entry.p.clone());
-            // 恢复不算"换过一张"：界面上的"已切换几次"说的是本次运行的轮播次数。
-            if direction != Direction::Remember {
+            // "恢复"与"编辑刷新"都不算换过一张：界面上的"已切换几次"说的是
+            // 本次运行的轮播次数。
+            if direction != Direction::Remember && direction != Direction::Refresh {
                 state.changes += 1;
             }
             state.last_change_millis = millis;
@@ -1208,9 +1361,10 @@ fn advance(
             log::info!(
                 "{} {} -> {}（{} ms）",
                 match direction {
-                    Direction::Forward => "换纸",
+                    Direction::Forward | Direction::Current => "换纸",
                     Direction::Backward => "退回",
                     Direction::Remember => "恢复",
+                    Direction::Refresh => "已更新被编辑的壁纸",
                     Direction::Static => unreachable!("上面已经分流"),
                 },
                 runtime.plan.monitor_name,
@@ -1388,6 +1542,8 @@ mod tests {
                 .map(|i| entry(&format!("C:/pics/{name}_{i}.png"), 800, 600))
                 .collect(),
             single_image: None,
+            aspect_min: None,
+            aspect_max: None,
         }
     }
 
@@ -1401,6 +1557,8 @@ mod tests {
             fit: FitMode::Fill,
             candidates: Vec::new(),
             single_image: Some(std::path::PathBuf::from(image)),
+            aspect_min: None,
+            aspect_max: None,
         }
     }
 
@@ -1409,6 +1567,8 @@ mod tests {
             monitor_name: monitor.to_string(),
             current: current.map(str::to_string),
             next: next.map(str::to_string),
+            order: None,
+            plan_fingerprint: None,
         }
     }
 
@@ -1713,10 +1873,10 @@ mod tests {
         let previewed = state_of(&playback, "screen-a").next.expect("应当有下一张");
         assert_ne!(current, previewed, "前提：预告的不是当前这张");
 
-        // 删除当前这张：移出候选，然后立刻换下一张。
+        // 删除当前这张：移出候选，然后把位置接住的旧预告设上去（不前进位置）。
         assert!(playback.forget_candidate("screen-a", &current));
         assert_eq!(
-            playback.next_on("screen-a", &sink_trait),
+            playback.apply_current("screen-a", &sink_trait),
             ControlOutcome::Applied
         );
 
@@ -1742,6 +1902,99 @@ mod tests {
         assert_eq!(
             playback.next_on("screen-does-not-exist", &sink_trait),
             ControlOutcome::UnknownScreen
+        );
+        assert!(sink.applied_files().is_empty());
+    }
+
+    #[test]
+    fn editing_the_current_wallpaper_refreshes_in_place_when_it_still_fits() {
+        // **用户 2026-12 的要求**："如果程序检测到我已经修改了当前正在播放的图像，
+        // 就立刻更新该图像"——判据用每块屏的长宽比筛选（用户选的 B）。
+        // 编辑后仍是横图 → 原地刷新：路径不变、预告不变、序列位置不变、
+        // 也不计入"已切换几次"。
+        let (sink, sink_trait) = RecordingSink::new();
+        let mut screen_plan = plan("screen-a", 3600, 5);
+        screen_plan.aspect_min = Some(1.0); // 这块屏只要横图。
+        let playback = Playback::new(vec![screen_plan]);
+        playback.apply_all(&sink_trait);
+
+        let current = state_of(&playback, "screen-a").current.clone().unwrap();
+        let next = state_of(&playback, "screen-a").next.clone().unwrap();
+        let changes = state_of(&playback, "screen-a").changes;
+        assert_ne!(current, next, "前提：当前与预告是两张");
+
+        // 编辑后仍是横图（1920x1080，比例 1.78 ≥ 1.0）→ 原地刷新。
+        let outcome = playback.refresh_edited("screen-a", 1920, 1080, &sink_trait);
+        assert_eq!(outcome, ControlOutcome::Applied);
+
+        let after = state_of(&playback, "screen-a");
+        assert_eq!(after.current.as_deref(), Some(current.as_str()), "还是同一张");
+        assert_eq!(
+            after.next.as_deref(),
+            Some(next.as_str()),
+            "预告不该变（序列位置没动）"
+        );
+        assert_eq!(after.changes, changes, "原地刷新不算「已切换」");
+        assert_eq!(
+            sink.applied_files().last().map(String::as_str),
+            Some(current.as_str()),
+            "最后设上去的还是这张（新像素）"
+        );
+    }
+
+    #[test]
+    fn editing_the_wallpaper_into_a_non_matching_aspect_switches_to_next() {
+        // **用户 2026-12 的要求的另一半**："如果不符合，则切换下一张"。
+        // 编辑后不再符合（横图被裁成竖图）→ 走正常的序列下一张，
+        // 位置前进、计数 +1。
+        let (sink, sink_trait) = RecordingSink::new();
+        let mut screen_plan = plan("screen-a", 3600, 5);
+        screen_plan.aspect_min = Some(1.0);
+        let playback = Playback::new(vec![screen_plan]);
+        playback.apply_all(&sink_trait);
+
+        let current = state_of(&playback, "screen-a").current.clone().unwrap();
+        let previewed = state_of(&playback, "screen-a").next.clone().unwrap();
+        let changes = state_of(&playback, "screen-a").changes;
+
+        // 编辑成了竖图（1080x1920，比例 0.56 < 1.0）→ 切下一张。
+        let outcome = playback.refresh_edited("screen-a", 1080, 1920, &sink_trait);
+        assert_eq!(outcome, ControlOutcome::Applied);
+
+        let after = state_of(&playback, "screen-a");
+        assert_eq!(
+            after.current.as_deref(),
+            Some(previewed.as_str()),
+            "不符合时切换的就是预告的那张（序列下一张）"
+        );
+        assert_ne!(after.current.as_deref(), Some(current.as_str()));
+        assert_eq!(after.changes, changes + 1, "这是一次真的切换");
+    }
+
+    #[test]
+    fn editing_without_any_aspect_bounds_always_refreshes() {
+        // 没配长宽比筛选的屏（默认）什么图都接受："还符合"恒成立。
+        let (sink, sink_trait) = RecordingSink::new();
+        let playback = Playback::new(vec![plan("screen-a", 3600, 5)]);
+        playback.apply_all(&sink_trait);
+        let current = state_of(&playback, "screen-a").current.clone().unwrap();
+
+        let outcome = playback.refresh_edited("screen-a", 1080, 1920, &sink_trait);
+        assert_eq!(outcome, ControlOutcome::Applied);
+        assert_eq!(
+            state_of(&playback, "screen-a").current.as_deref(),
+            Some(current.as_str())
+        );
+    }
+
+    #[test]
+    fn a_fixed_image_screen_does_not_refresh_like_a_rotating_one() {
+        // 固定单图不轮播："编辑检测"对它没有意义（它的图也只由设置改）。
+        let (sink, sink_trait) = RecordingSink::new();
+        let playback = Playback::new(vec![static_plan("screen-a", "C:/pics/only.png")]);
+        assert_eq!(
+            playback.refresh_edited("screen-a", 1920, 1080, &sink_trait),
+            ControlOutcome::FixedImage
         );
         assert!(sink.applied_files().is_empty());
     }
@@ -2422,6 +2675,8 @@ mod tests {
             fit: FitMode::Fill,
             candidates: paths.iter().map(|p| entry(p, 800, 600)).collect(),
             single_image: None,
+            aspect_min: None,
+            aspect_max: None,
         }
     }
 
@@ -2569,6 +2824,124 @@ mod tests {
         assert_ne!(
             static_plan("screen-a", "C:/pics/a.png").fingerprint(),
             plan_of("screen-a", 100, &[]).fingerprint()
+        );
+    }
+
+    #[test]
+    fn the_saved_sequence_continues_after_a_restart() {
+        // **用户 2026-12 的要求**："程序启动时自动加载上次退出时的列表和图像"。
+        // 走完整条链：播一阵 → memory() 落盘内容 → 用同一份计划建一个新的
+        // Playback（相当于重启）→ restore_memory → 下一次换纸必须接着旧序列。
+        let (_sink, sink_trait) = RecordingSink::new();
+        let playback = Playback::new(vec![plan("screen-a", 1, 8)]);
+        playback.apply_all(&sink_trait);
+        // 再走两张，让"当前"与"预告"都确定下来。
+        playback.next_on("screen-a", &sink_trait);
+        playback.next_on("screen-a", &sink_trait);
+
+        let memory = playback.memory();
+        assert_eq!(memory.len(), 1);
+        let saved = memory[0].order.clone().expect("应当存了序列");
+        let current = memory[0].current.clone().expect("应当有当前");
+        assert_eq!(saved.first(), Some(&current), "序列开头应当是当前那张");
+        let due_next = playback.states()[0].next.clone().expect("应当有预告");
+        assert_eq!(saved[1], due_next, "序列第二位应当是预告的那张");
+
+        // "重启"：同一份计划建新的 Playback。
+        let restarted = Playback::new(vec![plan("screen-a", 1, 8)]);
+        assert_eq!(
+            restarted.restore_memory(&memory),
+            vec!["screen-a".to_string()]
+        );
+        let after = restarted.states()[0].next.clone().expect("恢复后要有预告");
+        assert_eq!(
+            after, due_next,
+            "恢复后的预告必须是旧序列里的那张（而不是重新洗出来的）"
+        );
+
+        // 第一批是"把当前那张原样放回去"（恢复不算切换）。
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        let first = run_due(&restarted, &sink_trait);
+        assert_eq!(first.len(), 1, "恢复的那张要立刻放回去：{first:?}");
+        assert_eq!(first[0].1, ControlOutcome::Applied);
+        assert_eq!(
+            restarted.states()[0].current.as_deref(),
+            Some(current.as_str())
+        );
+
+        // 第一次自动切换必须落在旧序列预告的那张上。
+        restarted.mark_all_due();
+        let second = run_due(&restarted, &sink_trait);
+        assert_eq!(second[0].1, ControlOutcome::Applied);
+        assert_eq!(
+            restarted.states()[0].current.as_deref(),
+            Some(due_next.as_str()),
+            "第一次自动切换必须接着旧序列走"
+        );
+    }
+
+    #[test]
+    fn a_changed_candidate_fingerprint_discards_the_old_sequence() {
+        // **用户 2026-12 选定的"乙"**：候选变了就重洗，不硬播旧序列。
+        // 指纹对不上 → 序列作废、位置摆到当前那张（在新洗的序列里）。
+        let (_sink, sink_trait) = RecordingSink::new();
+        let playback = Playback::new(vec![plan("screen-a", 100, 6)]);
+        playback.apply_all(&sink_trait);
+        let mut memory = playback.memory();
+        let current = memory[0].current.clone().unwrap();
+        // 伪造一份"对不上"的指纹（例如用户换了一批候选）。
+        memory[0].plan_fingerprint = Some("已经不存在的指纹".to_string());
+
+        let restarted = Playback::new(vec![plan("screen-a", 100, 6)]);
+        assert_eq!(
+            restarted.restore_memory(&memory),
+            vec!["screen-a".to_string()],
+            "当前那张还在候选里，应当照常恢复"
+        );
+        assert_eq!(
+            restarted.states()[0].current.as_deref(),
+            Some(current.as_str()),
+            "当前那张要放回去（这是 1.11 的承诺，不因重洗而废）"
+        );
+        // 后续预告来自新洗的序列：序列内容不再与旧的相同。
+        let revived = restarted.memory();
+        assert_ne!(
+            revived[0].order.as_deref(),
+            memory[0].order.as_deref(),
+            "指纹对不上时不得沿用旧序列"
+        );
+    }
+
+    #[test]
+    fn a_sequence_with_a_path_that_left_the_candidates_is_discarded() {
+        // 序列里有一张图已经被移出候选（用户删过、或换了图库）：
+        // 整体放弃旧序列、照样恢复当前那张。
+        let (_sink, sink_trait) = RecordingSink::new();
+        let playback = Playback::new(vec![plan("screen-a", 100, 6)]);
+        playback.apply_all(&sink_trait);
+        let mut memory = playback.memory();
+        let current = memory[0].current.clone().unwrap();
+        let mut broken: Vec<String> = memory[0].order.clone().unwrap();
+        broken[3] = "C:/pics/gone.png".to_string();
+        let broken_copy = broken.clone();
+        memory[0].order = Some(broken);
+
+        // 指纹必须一致（排除"指纹对不上"那条路），只测"序列里有图不在了"。
+        let restarted = Playback::new(vec![plan("screen-a", 100, 6)]);
+        memory[0].plan_fingerprint = Some(playback.memory()[0].plan_fingerprint.clone().unwrap());
+        assert_eq!(
+            restarted.restore_memory(&memory),
+            vec!["screen-a".to_string()],
+            "序列作废但当前那张应当恢复"
+        );
+        assert_eq!(
+            restarted.states()[0].current.as_deref(),
+            Some(current.as_str())
+        );
+        assert_ne!(
+            restarted.memory()[0].order.as_deref(),
+            Some(broken_copy.as_slice()),
+            "残破的序列不得被沿用"
         );
     }
 }

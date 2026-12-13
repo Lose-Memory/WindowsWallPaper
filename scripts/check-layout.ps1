@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    界面排版自检：六个页面各截一张图，并跑十条客观判据。
+    界面排版自检：六个页面各截一张图，并跑十一条客观判据。
 
 .DESCRIPTION
     ## 为什么需要它
@@ -18,7 +18,7 @@
     ## 它证明什么、不证明什么
 
     **证明**：排版（有没有折行、溢出、列宽错位）、以及"按钮点下去界面上会发生
-    什么"这类接线问题。十条判据是**数字**，不是人眼看图：
+    什么"这类接线问题。十一条判据是**数字**，不是人眼看图：
 
       1. 开关联图库之后名字输入框的宽度变化必须是 0（对照组会打印出 -15px 的
          真实差异，说明这条判据确实在守着一个真问题）；
@@ -54,6 +54,10 @@
          漏改，点按钮只会得到 `Command playback_safe not found`，而当时的九条判据
          只数了"有一个写着 NSFW 的按钮"、没有点它。同一趟还顺带静态比对了
          "前端调用的每个命令名都在 `generate_handler!` 里"（构建脚本也有同一道闸）。
+     11. **每屏一对「上一张 / 下一张」按钮**（1.16.0）：每块屏各一个、顶部的全局
+         一对仍在；点第一块屏的那两个按钮，调的分别是
+         `playback_previous_screen` / `playback_next_screen`，且只带那一块屏的
+         显示器名（`PSCREEN_*`）。
 
     **不证明**：真机行为（设壁纸、托盘、COM、WebView2 的渲染）。那些仍然只能
     跑真程序 + 看 `logs\app.log`。
@@ -62,7 +66,7 @@
     跳过前端构建（刚构建过、只想重截图时用）。
 
 .PARAMETER NoShots
-    只跑十条判据，不截图。
+    只跑十一条判据，不截图。
 #>
 [CmdletBinding()]
 param(
@@ -707,6 +711,32 @@ if ($nsfw -notmatch 'NSFW_CLICK_TOAST=已进入 NSFW 模式') {
     $failures += "点 NSFW 按钮之后没有把后端那句话浮出来：$nsfw"
 }
 
+# --- 判据 11：每屏一对「上一张 / 下一张」，且只控制那一块屏 --------------------#
+#
+# 1.16.0：用户要求"为每块屏幕新增一个独立的上一张和下一张按钮……保留这个同时
+# 更改两个屏幕的"。因此：全局一对仍在、每屏各一对、点击只带本屏显示器名。
+Write-Step '判据 11：每屏上一张/下一张按钮只控制这一块屏'
+$screen = Get-Marker (Get-Dom '?page=playback&screenprobe=1') 'PSCREEN_PREV_BUTTONS=[^<]*'
+Write-Host "  $screen"
+if ($screen -notmatch 'PSCREEN_PREV_BUTTONS=2') {
+    $failures += "每屏的「上一张」按钮数不对（两块屏各一个）：$screen"
+}
+if ($screen -notmatch 'PSCREEN_NEXT_BUTTONS=2') {
+    $failures += "每屏的「下一张」按钮数不对（两块屏各一个）：$screen"
+}
+if ($screen -notmatch 'PSCREEN_GLOBAL_PREV=true') {
+    $failures += "顶部的全局「上一张」不见了（用户要求保留）：$screen"
+}
+if ($screen -notmatch 'PSCREEN_GLOBAL_NEXT=true') {
+    $failures += "顶部的全局「下一张」不见了（用户要求保留）：$screen"
+}
+if ($screen -notmatch 'PSCREEN_PREV_CALL=true') {
+    $failures += "点每屏的「上一张」调用的不是 playback_previous_screen、或带错了显示器名：$screen"
+}
+if ($screen -notmatch 'PSCREEN_NEXT_CALL=true') {
+    $failures += "点每屏的「下一张」调用的不是 playback_next_screen、或带错了显示器名：$screen"
+}
+
 # 构建期那道闸（`frontend/api.ts` 的命令名 vs `generate_handler!`）也在这里跑一遍：
 # 排版自检本来就是"改完先自己验一遍"，而这类名字不一致要等用户点下去才会暴露。
 Write-Step '前端命令名与后端注册表一致（与 build-package.ps1 同一套比对）'
@@ -750,5 +780,5 @@ if ($failures.Count -gt 0) {
     $failures | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
     exit 1
 }
-Write-Host '排版自检通过（十条判据全部成立）。' -ForegroundColor Green
+Write-Host '排版自检通过（十一条判据全部成立）。' -ForegroundColor Green
 Write-Host '注意：这只证明界面排版与接线，真机行为仍然要跑真程序 + 看日志。' -ForegroundColor DarkYellow

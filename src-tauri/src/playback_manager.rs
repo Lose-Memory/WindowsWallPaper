@@ -48,8 +48,10 @@ pub enum PlaybackCommand {
     /// 因此这里切过去的必须**正是**预览里那张（`Selector` 已经把它算准了，
     /// 见 §10.36；这条指令走的就是同一个抽签序列）。
     NextScreen { monitor_name: String },
+    /// 单独把某一块屏退回上一张（另一块完全不动）。1.16.0 起界面每屏一对按钮。
+    PreviousScreen { monitor_name: String },
     /// 「删除当前壁纸」的后半截：把已经移进回收站的那张图**移出候选**，
-    /// 并立刻换下一张。
+    /// 并把位置接住的旧预告设上去（固定序列模型下 `forget` 已经让位置停在后一张上）。
     ///
     /// 前半截（把文件移进 `data/trash/`、把条目从索引里删掉）在命令层同步做完，
     /// 因为那两步很快且失败必须立刻告诉用户；这一步要动 [`Playback`] 与解码，
@@ -269,6 +271,15 @@ pub struct PlaybackManager {
     /// `spawn_scheduler` 不必多一个参数，也不存在"上一次的临时记忆被下一次启动
     /// 误用"的窗口。
     memory_override: Mutex<Option<Vec<wwp_core::playback::ScreenMemory>>>,
+    /// 调度线程**最近一次落盘的那份记忆**（含序列）。
+    ///
+    /// ## 为什么需要它（1.16.0 的固定序列模型）
+    ///
+    /// 进入 NSFW 模式那一刻要把"屏幕上现在是什么、序列播到哪儿"记下来（`pre_nsfw`），
+    /// 命令层的 `memory_snapshot` 只有各屏的当前/预告、拿不到整条序列——序列只活在
+    /// 调度线程手里的选择器里。因此调度线程每次把记忆写盘时也往这里放一份，
+    /// 命令层优先取它；空的时候（还没轮播过）退回老的"当前 + 预告"拼法。
+    last_memory: Arc<Mutex<Vec<wwp_core::playback::ScreenMemory>>>,
     /// 现在有几个"换纸线程"正在跑（见 [`SwitchGuard`]）。
     ///
     /// ## 为什么需要它（用户报的"切 NSFW 有几百毫秒延时"）
@@ -305,6 +316,7 @@ impl PlaybackManager {
             data_dir: Mutex::new(std::path::PathBuf::new()),
             pre_nsfw: Mutex::new(Vec::new()),
             memory_override: Mutex::new(None),
+            last_memory: Arc::new(Mutex::new(Vec::new())),
             switches: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -341,10 +353,11 @@ impl PlaybackManager {
 
     /// 收一份"每块屏现在显示什么"的记忆。
     ///
-    /// 两个来源，缺一不可：
+    /// 首选**调度线程最近落盘的那份**（`last_memory`）：它带着整条播放序列，
+    /// 退出 NSFW 之后再进来时可以原样接续（1.16.0 的固定序列模型）。
+    /// 拿不到（还没轮播过）时退回两个来源拼一份，缺一不可：
     ///
-    /// - **调度线程发布的实时状态**（`self.screens`）：它同时带着「下一张」
-    ///   （只有选择器算得出来），退出 NSFW 之后"第一次切换用哪张"靠的就是它；
+    /// - **调度线程发布的实时状态**（`self.screens`）：它同时带着「下一张」；
     /// - **[`PlaybackManager::shown`]**：调度线程不在跑时实时状态是空的
     ///   （刚点过「重新加载」、上次就停在 NSFW 模式里），而那份记忆是
     ///   "最后被我们设上去的是哪张"，正是要放回去的那一张。
@@ -352,6 +365,13 @@ impl PlaybackManager {
     /// 名字按**大小写不敏感**比对：两边都来自同一份绑定列表，但中间隔着一次
     /// JSON 往返（与 `shown_for` 同一条理由）。
     fn memory_snapshot(&self) -> Vec<wwp_core::playback::ScreenMemory> {
+        {
+            let persisted = self.last_memory.lock().unwrap_or_else(|e| e.into_inner());
+            if !persisted.is_empty() {
+                return persisted.clone();
+            }
+        }
+
         let shown = self.shown_snapshot();
         let lookup = |name: &str| -> Option<String> {
             shown
@@ -372,6 +392,8 @@ impl PlaybackManager {
                     .clone()
                     .or_else(|| lookup(&state.monitor_name)),
                 next: state.next.clone(),
+                order: None,
+                plan_fingerprint: None,
             })
             .collect();
 
@@ -384,13 +406,15 @@ impl PlaybackManager {
                     monitor_name: name,
                     current: Some(path),
                     next: None,
+                    order: None,
+                    plan_fingerprint: None,
                 });
             }
         }
 
         // 一条内容都没有的屏没有恢复价值（`restore_memory` 也认不出它），
         // 留着只会让"恢复了几块屏"这个数字虚高。
-        out.retain(|record| record.current.is_some() || record.next.is_some());
+        out.retain(|record| record.current.is_some());
         out
     }
 
@@ -779,7 +803,9 @@ impl PlaybackManager {
             state_dir: self.data_dir(),
             // 初值 `None`：第一轮一定写一次（见 `persist_memory`）。
             remembered: None,
+            last_memory: Arc::clone(&self.last_memory),
             switches: Arc::clone(&self.switches),
+            watch: std::collections::HashMap::new(),
         };
         std::thread::Builder::new()
             .name("wwp-playback-manager".to_string())
@@ -921,6 +947,22 @@ impl PlaybackManager {
             return Ok(false);
         }
         self.send(PlaybackCommand::NextScreen {
+            monitor_name: monitor_name.to_string(),
+        })?;
+        Ok(true)
+    }
+
+    /// 单独把某一块屏退回上一张（另一块不动）。1.16.0 起每屏一对按钮走这里。
+    pub fn previous_screen(&self, monitor_name: &str) -> Result<bool, String> {
+        // 与 `next_screen` 同一套存在性判断。
+        if !self
+            .bindings()
+            .iter()
+            .any(|b| b.monitor_name.eq_ignore_ascii_case(monitor_name))
+        {
+            return Ok(false);
+        }
+        self.send(PlaybackCommand::PreviousScreen {
             monitor_name: monitor_name.to_string(),
         })?;
         Ok(true)
@@ -1211,43 +1253,34 @@ struct ManagerShared {
     ///
     /// 初值故意是 `None`（而不是启动时算出的那份）：那样第一轮一定会写一次，
     /// 于是"文件被用户删了/坏了"也会被立刻修好，不必等到下一次换纸。
-    remembered: Option<Vec<String>>,
+    /// 1.16.0 起整份记忆直接比较（含序列）：序列变了但当前/预告恰巧没变时
+    /// 也要落盘，否则重启后接上的会是一条旧序列。
+    remembered: Option<Vec<wwp_core::playback::ScreenMemory>>,
+    /// 最近一次落盘的记忆，也放一份给命令层（进入 NSFW 前记序列用它）。
+    last_memory: Arc<Mutex<Vec<wwp_core::playback::ScreenMemory>>>,
     /// 正在换纸的线程数（见 [`SwitchGuard`]）。
     switches: Arc<AtomicUsize>,
+    /// 编辑检测的状态：显示器名 → 当前那张源图最近一次看到的文件状态
+    /// （见 [`watch_edited_wallpapers`]）。
+    watch: std::collections::HashMap<String, FileStamp>,
 }
 
-/// 把各屏的实时状态收成"要落盘的那份记忆"。
+/// 一块屏"正在显示的那张源图"的文件状态（**编辑检测**用，1.16.0）。
 ///
-/// 只留**有内容**的屏：一块屏被拔掉之后，它那条空记录不该一直留在文件里
-/// （与 `playback_state::save` 的过滤是同一条，这里做一遍是为了让
-/// "要不要写盘"的比较与真正写下去的内容一致）。
-fn memory_of(states: &[ScreenState]) -> Vec<wwp_core::playback::ScreenMemory> {
-    states
-        .iter()
-        .filter(|state| state.current.is_some() || state.next.is_some())
-        .map(|state| wwp_core::playback::ScreenMemory {
-            monitor_name: state.monitor_name.clone(),
-            current: state.current.clone(),
-            next: state.next.clone(),
-        })
-        .collect()
-}
-
-/// 这份记忆的"内容指纹"，只用来比对变没变。
-fn memory_fingerprint(memory: &[wwp_core::playback::ScreenMemory]) -> Vec<String> {
-    let mut lines: Vec<String> = memory
-        .iter()
-        .map(|screen| {
-            format!(
-                "{}|{}|{}",
-                screen.monitor_name,
-                screen.current.as_deref().unwrap_or(""),
-                screen.next.as_deref().unwrap_or("")
-            )
-        })
-        .collect();
-    lines.sort();
-    lines
+/// ## 这个功能解决什么（用户 2026-12 的要求）
+///
+/// 用户有时会在编辑器里改**正在播放**的那张图。程序检测到"当前源图被修改
+/// 且改完稳定下来"，就立刻把新图像重新设上桌面；若编辑后不再符合这块屏的
+/// 长宽比筛选（用户选定的判据），就切到序列下一张。
+struct FileStamp {
+    /// 正在盯的源图路径（换成另一张图时重新记基线）。
+    path: String,
+    /// 上次看到的修改时间与大小。两者都不变才算"没动过"。
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    /// 变化之后**连续**保持不变的轮数；满 [`STABLE_ROUNDS`] 才动手。
+    /// 编辑器保存经常连着写几次（或先写临时文件再改名），半截文件不该上屏。
+    stable: u32,
 }
 
 impl ManagerShared {
@@ -1258,19 +1291,19 @@ impl ManagerShared {
     /// Windows 的关机、注销与"任务管理器结束任务"都不保证给程序一次收尾机会，
     /// 只在退出时写等于"正常退出才有记忆"。换纸是分钟级事件，因此这里几乎
     /// 总是"比一比就返回"，开销可以忽略（见 `playback_state` 模块的说明）。
-    fn persist_memory(&mut self, states: &[ScreenState]) {
-        let memory = memory_of(states);
-        let fingerprint = memory_fingerprint(&memory);
-        if self.remembered.as_ref() == Some(&fingerprint) {
+    fn persist_memory(&mut self, memory: &[wwp_core::playback::ScreenMemory]) {
+        if self.remembered.as_ref() == Some(&memory.to_vec()) {
             return;
         }
+        let owned = memory.to_vec();
         if self.state_dir.as_os_str().is_empty() {
             // 还没告诉我们数据目录（理论上不会发生）：不写，但也别每轮重试。
-            self.remembered = Some(fingerprint);
+            self.remembered = Some(owned);
             return;
         }
-        playback_state::save(&self.state_dir, &memory);
-        self.remembered = Some(fingerprint);
+        playback_state::save(&self.state_dir, memory);
+        *self.last_memory.lock().unwrap_or_else(|e| e.into_inner()) = owned.clone();
+        self.remembered = Some(owned);
     }
 }
 
@@ -1329,6 +1362,10 @@ impl FullscreenDebounce {
 /// 调度线程每轮最多睡 500 ms，因此 3 轮约等于 1.5 秒。
 const RESUME_STREAK: u32 = 3;
 
+/// "内容变化后连续稳定这么多轮"才认定编辑完成。3 轮 ≈ 1.5 秒
+/// （与 [`RESUME_STREAK`] 同一个节奏——调度线程每轮最多睡 500 ms）。
+const STABLE_ROUNDS: u32 = 3;
+
 /// 手里的显示器列表多久算"还新鲜"，可以直接用它设壁纸。
 ///
 /// 比"用户点一次按钮"的间隔长得多（没人一秒内连点 NSFW），
@@ -1354,6 +1391,92 @@ impl SwitchGuard {
 impl Drop for SwitchGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// 「编辑检测」（1.16.0）：每轮看一眼"正在播放的源图"有没有被用户在编辑器里改过。
+///
+/// ## 为什么放调度线程的循环里而不是另起线程
+///
+/// 与全屏检测同一个理由（见 [`FullscreenDebounce::sync`]）：本循环最多睡 500 ms，
+/// 它天然就是"每半秒看一次"的节奏；每次只 `stat` 两块屏的两个文件，微秒级开销。
+///
+/// ## 全过程（防抖是刻意加的）
+///
+/// 1. 只盯**正在轮播、有当前图、没被暂停**的屏；固定单图 / NSFW（没有候选）与
+///    暂停中的屏不碰——暂停期间不该私自换图，编辑了也等继续之后再说；
+/// 2. 文件时间或大小变了 → 开始数"连续不变的轮数"，满 [`STABLE_ROUNDS`]（≈1.5 s）
+///    才动手：编辑器保存经常连着写几次，半截文件不该上屏；
+/// 3. 稳定了 → 读文件头部拿新尺寸 → 交给 [`Playback::refresh_edited`]：
+///    还符合这块屏的长宽比筛选就**原地刷新**（同一张、新的像素、序列位置不动），
+///    不符合就切到序列下一张；
+/// 4. 全程只读用户文件、只改壁纸，不 index 不挪文件。
+fn watch_edited_wallpapers(
+    watch: &mut std::collections::HashMap<String, FileStamp>,
+    playback: &Playback,
+    sink: &Arc<dyn wwp_core::playback::WallpaperSink>,
+) {
+    for state in playback.states() {
+        // 固定单图/NSFW（无候选）与暂停中的屏不盯（见函数说明）。
+        if state.candidate_count == 0 || state.paused || playback.is_paused() {
+            watch.remove(&state.monitor_name);
+            continue;
+        }
+        let Some(current) = state.current.clone() else {
+            watch.remove(&state.monitor_name);
+            continue;
+        };
+
+        let path = std::path::PathBuf::from(&current);
+        let meta = match std::fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(_) => {
+                // 文件被移走/删掉：那不是"编辑"，交给删除/换纸的既有路径处理。
+                watch.remove(&state.monitor_name);
+                continue;
+            }
+        };
+        let modified = meta.modified().ok();
+        let len = meta.len();
+
+        let stamp = watch.entry(state.monitor_name.clone()).or_insert(FileStamp {
+            path: current.clone(),
+            modified,
+            len,
+            stable: 0,
+        });
+        if stamp.path != current {
+            // 换了另一张图：重记基线，谈不上"编辑"。
+            stamp.path = current;
+            stamp.modified = modified;
+            stamp.len = len;
+            stamp.stable = 0;
+            continue;
+        }
+        if stamp.modified == modified && stamp.len == len {
+            // 没变：防抖只在**连续**不变的轮数上数。
+            stamp.stable = 0;
+            continue;
+        }
+        stamp.modified = modified;
+        stamp.len = len;
+        stamp.stable += 1;
+        if stamp.stable < STABLE_ROUNDS {
+            continue;
+        }
+        stamp.stable = 0;
+
+        // 已经稳定了：读头部拿新尺寸，交给引擎判定"刷新还是切下一张"。
+        match wwp_core::library::probe::probe_file(&path) {
+            wwp_core::library::Probe::Sized { width, height, .. } => {
+                let outcome = playback.refresh_edited(&state.monitor_name, width, height, sink);
+                log_outcomes(&[(state.monitor_name.clone(), outcome)]);
+            }
+            other => log::warn!(
+                "检测到 {} 被修改，但读不出新的尺寸（{:?}），这一轮不动它",
+                current, other
+            ),
+        }
     }
 }
 
@@ -1413,6 +1536,12 @@ fn run_manager(
                 log_outcomes(&[(monitor_name.clone(), outcome)]);
                 *shared.screens.lock().unwrap_or_else(|e| e.into_inner()) = playback.states();
             }
+            Some(PlaybackCommand::PreviousScreen { monitor_name }) => {
+                // 与 NextScreen 同一个道理：只退这一块屏。
+                let outcome = playback.previous_on(&monitor_name, &sink);
+                log_outcomes(&[(monitor_name.clone(), outcome)]);
+                *shared.screens.lock().unwrap_or_else(|e| e.into_inner()) = playback.states();
+            }
             Some(PlaybackCommand::ForgetAndNext { monitor_name, path }) => {
                 // 先把"我们最后设上去的那张"从记忆里抹掉：它已经进了回收站，
                 // 界面上再显示它就会变成"当前显示：一个不存在的文件"。
@@ -1425,11 +1554,11 @@ fn run_manager(
                     });
                 }
                 playback.forget_candidate(&monitor_name, &path);
-                // 即使它本来不在候选里（例如计划刚被重建过）也要换一张：
-                // 用户点这个按钮的意思是"这张不要了，换下一张"。
-                let outcome = playback.next_on(&monitor_name, &sink);
+                // 固定序列模型：`forget` 已经把位置接在旧预告上，这里把那一张
+                // 设上去（**不前进位置**，前进会跳过预告）。若无候选则照常报清。
+                let outcome = playback.apply_current(&monitor_name, &sink);
                 log_outcomes(&[(monitor_name.clone(), outcome)]);
-                // 换了纸之后立刻把新状态发布出去，界面不必等下一轮。
+                // 换完立刻把新状态发布出去，界面不必等下一轮。
                 *shared.screens.lock().unwrap_or_else(|e| e.into_inner()) = playback.states();
             }
             Some(PlaybackCommand::ReplacePlans { plans }) => {
@@ -1490,6 +1619,9 @@ fn run_manager(
         // 放在后面会让"全屏中已暂停"这个标记晚一轮才显示出来。
         fullscreen.sync(&playback, shared.pause_on_fullscreen.load(Ordering::SeqCst));
 
+        // 「编辑检测」：用户改了正在播放的那张图就更新/切下一张（1.16.0）。
+        watch_edited_wallpapers(&mut shared.watch, &playback, &sink);
+
         // 把最新状态写给界面，并记下"每块屏现在显示的是哪张源图"。
         let states = playback.states();
         {
@@ -1501,8 +1633,9 @@ fn run_manager(
             }
         }
         // 顺手把"退出时的播放位置"记下来（内容没变就什么都不做）。
-        // 放在这里是因为 `states` 恰好就是最新的一份，而它已经算好了。
-        shared.persist_memory(&states);
+        // 记忆由引擎算（`Playback::memory`）：它拿着选择器，序列只有它拼得出来。
+        let memory = playback.memory();
+        shared.persist_memory(&memory);
         *shared.screens.lock().unwrap_or_else(|e| e.into_inner()) = states;
     }
 
@@ -1559,6 +1692,8 @@ mod tests {
             fit: FitMode::Fill,
             candidates: paths.iter().map(|p| entry(p)).collect(),
             single_image: None,
+            aspect_min: None,
+            aspect_max: None,
         }
     }
 
@@ -1572,6 +1707,8 @@ mod tests {
             fit: FitMode::Fill,
             candidates: Vec::new(),
             single_image: Some(std::path::PathBuf::from(image)),
+            aspect_min: None,
+            aspect_max: None,
         }
     }
 

@@ -871,6 +871,10 @@ pub fn build_plans(
                 fit,
                 candidates,
                 single_image,
+                // 编辑检测的判据（见 `ScreenPlan::aspect_min` 的说明）：建计划时
+                // 顺手带着，运行中不必再回设置里找。
+                aspect_min: filter.aspect_min,
+                aspect_max: filter.aspect_max,
             }
         })
         .collect()
@@ -878,23 +882,8 @@ pub fn build_plans(
 
 /// 逐屏筛选条件。
 fn passes_filter(entry: &LibraryEntry, filter: &crate::config::FilterSettings) -> bool {
-    let aspect = entry.aspect();
-    if let Some(min) = filter.aspect_min {
-        // 下限**包含**：正好等于下限的图通过。
-        if aspect < min {
-            return false;
-        }
-    }
-    if let Some(max) = filter.aspect_max {
-        // 上限**不包含**：正好等于上限的图被排除。
-        //
-        // 这个 `>=` 与 `<=` 的差别不是随意的（用户明确要求"含下限不含上限"）。
-        // 半开区间 [min, max) 的好处是**相邻区间可以无重叠地拼接**：
-        // 一块屏要 [1.3, ∞)、另一块要 [0, 1.3)，正好把所有图分完、不重不漏。
-        // 如果两边都包含，比值恰好 1.3 的图会同时落进两块屏。
-        if aspect >= max {
-            return false;
-        }
+    if !aspect_within_bounds(entry.w, entry.h, filter.aspect_min, filter.aspect_max) {
+        return false;
     }
     if let Some(min_width) = filter.min_width {
         // 尺寸类下限同理包含（"至少这么宽"是自然的读法）。
@@ -904,6 +893,38 @@ fn passes_filter(entry: &LibraryEntry, filter: &crate::config::FilterSettings) -
     }
     if let Some(min_height) = filter.min_height {
         if entry.h < min_height {
+            return false;
+        }
+    }
+    true
+}
+
+/// 一组宽高是否落在**半开区间 `[min, max)`** 的长宽比范围内。
+///
+/// 这是"长宽比筛选"判据的**唯一实现**（`passes_filter` 也走它，§7.3：
+/// 同一件事不要有两套逻辑）。1.16.0 的「编辑检测」要用它回答
+/// "这张图编辑之后还符合这块屏吗"——那时候选条目里的旧尺寸已经失效，
+/// 只能拿新探测到的宽高对着边界现算，因此它必须独立于 `LibraryEntry` 存在。
+///
+/// 边界语义与筛选完全一致：下限**包含**、上限**不包含**（用户明确要求；
+/// 半开区间的好处是两个相邻区间可以不重不漏地拼接，见 `passes_filter` 时代
+/// 的说明）。两边界都缺省时任何图都通过。
+pub fn aspect_within_bounds(
+    width: u32,
+    height: u32,
+    min: Option<f64>,
+    max: Option<f64>,
+) -> bool {
+    let aspect = width as f64 / height as f64;
+    if let Some(min) = min {
+        // 下限**包含**：正好等于下限的图通过。
+        if aspect < min {
+            return false;
+        }
+    }
+    if let Some(max) = max {
+        // 上限**不包含**：正好等于上限的图被排除。
+        if aspect >= max {
             return false;
         }
     }
@@ -1424,6 +1445,26 @@ mod tests {
         };
         assert!(passes_filter(&entry(1440, 2560), &filter));
         assert!(!passes_filter(&entry(2560, 1440), &filter));
+    }
+
+    #[test]
+    fn aspect_within_bounds_keeps_the_half_open_interval() {
+        // **编辑检测的判据（用户 2026-12 选 B）**：与 `passes_filter` 的
+        // 半开区间语义**必须逐点一致**（此处是唯一实现，`passes_filter`
+        // 自己就走它）。下限包含、上限不包含：
+        assert!(aspect_within_bounds(1300, 1000, Some(1.3), None), "正好等于下限应通过");
+        assert!(!aspect_within_bounds(1299, 1000, Some(1.3), None), "低于下限应被挡下");
+        assert!(!aspect_within_bounds(1300, 1000, None, Some(1.3)), "正好等于上限应被挡下");
+        assert!(aspect_within_bounds(1000, 1300, None, Some(1.3)), "低于上限应通过");
+        assert!(!aspect_within_bounds(1400, 1000, None, Some(1.3)), "高于上限应被挡下");
+        // 两端都给：区间 [1.0, 1.3)。
+        assert!(aspect_within_bounds(1200, 1000, Some(1.0), Some(1.3)));
+        assert!(!aspect_within_bounds(1400, 1000, Some(1.0), Some(1.3)), "超出上限应被挡下");
+        // 两边都缺省：什么图都放行（没配筛选的屏）。
+        assert!(aspect_within_bounds(1, 3000, None, None));
+        // 竖区间 [0, 0.9)：竖图放行、横图挡下（本机竖屏的典型用法）。
+        assert!(aspect_within_bounds(1440, 2560, None, Some(0.9)));
+        assert!(!aspect_within_bounds(2560, 1440, None, Some(0.9)));
     }
 
     #[test]

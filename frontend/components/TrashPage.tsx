@@ -4,13 +4,19 @@ import {
   formatBytes,
   formatTime,
   onTrashEmptyProgress,
+  type SettingsInfo,
   type TrashEntryView,
 } from "../api";
+import { Tooltip } from "./Tooltip";
 import { TIPS } from "../tooltip-texts";
 
 interface Props {
   /** 右上角浮动提示。由 App 提供，因为它不属于任何单个页面。 */
   notify: (text: string, kind?: "ok" | "error") => void;
+  /** 当前设置：回收站数量上限在这里（用户在回收站页直接改）。 */
+  settings: SettingsInfo;
+  /** 设置保存成功后的回调（由 App 提供，与其它页面一致）。 */
+  onSettingsChanged: (next: SettingsInfo) => void;
 }
 
 /**
@@ -61,7 +67,7 @@ interface Props {
  *
  * 想彻底删掉，得用户自己在系统回收站里再清一次——那一步不归我们。
  */
-export function TrashPage({ notify }: Props) {
+export function TrashPage({ notify, settings, onSettingsChanged }: Props) {
   const [items, setItems] = React.useState<TrashEntryView[] | null>(null);
   const [thumbs, setThumbs] = React.useState<Record<string, string>>({});
   const [errors, setErrors] = React.useState<Record<string, string>>({});
@@ -264,6 +270,34 @@ export function TrashPage({ notify }: Props) {
   const bytes = (items ?? []).reduce((sum, item) => sum + item.bytes, 0);
   const has = count > 0;
 
+  /**
+   * 回收站数量上限（用户 2026-12 的要求："新增一个设置，允许用户设置回收站保留
+   * 的上限数量……这个数量在回收站页面允许用户自己设置"）。
+   *
+   * 0 = 不限制。失焦才提交一次（与其它字段一致，每敲一个字符保存会把日志刷满），
+   * 且只在真的变了时提交；非数字或负数按 0（不限制）处理。
+   */
+  const [limitDraft, setLimitDraft] = React.useState(String(settings.general.trashLimit ?? 0));
+  React.useEffect(() => {
+    setLimitDraft(String(settings.general.trashLimit ?? 0));
+  }, [settings.general.trashLimit]);
+  const saveLimit = () => {
+    const parsed = Math.max(0, Math.floor(Number(limitDraft) || 0));
+    if (parsed !== (settings.general.trashLimit ?? 0)) {
+      void (async () => {
+        try {
+          const next = await api.settingsUpdate({ trashLimit: parsed });
+          onSettingsChanged(next);
+          notify("设置已保存");
+        } catch (cause) {
+          // 保存失败要浮出来——只藏在页面里的话用户会以为保存成功了。
+          notify(`保存失败：${String(cause)}`, "error");
+        }
+      })();
+    }
+    setLimitDraft(String(parsed));
+  };
+
   return React.createElement(
     "div",
     null,
@@ -372,6 +406,35 @@ export function TrashPage({ notify }: Props) {
           "span",
           { className: "wwp-value wwp-dim" },
           path || "正在读取…",
+        ),
+      ),
+      // 数量上限（用户 2026-12 的要求：在回收站页自己设）。失焦保存，
+      // 提示挂在标签上（说明不进界面正文，项目惯例，见 §10.22）。
+      React.createElement(
+        "div",
+        { className: "wwp-row", style: { marginTop: 8 }, "data-trash-limit-row": "" },
+        React.createElement(
+          "span",
+          { className: "wwp-label" },
+          React.createElement(Tooltip, {
+            text: TIPS.trashLimit,
+            children: React.createElement("span", null, "数量上限"),
+          }),
+        ),
+        React.createElement(
+          "span",
+          { className: "wwp-value" },
+          React.createElement("input", {
+            className: "wwp-input wwp-input-sm",
+            style: { width: 96 },
+            placeholder: "0 = 不限制",
+            inputMode: "numeric",
+            value: limitDraft,
+            "aria-label": "回收站数量上限",
+            onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+              setLimitDraft(e.target.value.replace(/[^0-9]/g, "")),
+            onBlur: saveLimit,
+          }),
         ),
       ),
       React.createElement(

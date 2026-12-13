@@ -44,13 +44,19 @@ pub struct PlaybackState {
 
 /// 这条记录里有没有值得恢复的东西。
 ///
-/// 两边都空的记录不写进文件：一块屏被拔掉之后留下的空条目只会让文件越来越长。
+/// 没有"当前"的记录不写进文件：一块屏被拔掉之后留下的空条目只会让文件越来越长；
+/// 而没有当前时序列（`order`）也失去了起点，恢复不了（1.16.0 起序列随记忆一起存）。
 fn is_empty(memory: &ScreenMemory) -> bool {
-    memory.current.is_none() && memory.next.is_none()
+    memory.current.is_none()
 }
 
 /// 当前写入的格式版本。
-const FORMAT_VERSION: u32 = 1;
+///
+/// 2（1.16.0）：每个屏多存 `order`（从当前起的完整播放序列）与 `planFingerprint`
+/// （生成时的候选指纹）。1（1.11.0~1.15.0）：只有 current / next。
+/// **版本 1 的文件仍然认**：读进来当"没有序列"处理，恢复退回旧语义
+/// （恢复当前 + 第一次切换用记下的 next），用户升级不丢任何东西。
+const FORMAT_VERSION: u32 = 2;
 
 fn state_path(data_dir: &Path) -> PathBuf {
     data_dir.join("playback-state.json")
@@ -66,14 +72,16 @@ pub fn load(data_dir: &Path) -> Vec<ScreenMemory> {
         return Vec::new();
     };
     match serde_json::from_str::<PlaybackState>(&text) {
-        Ok(state) if state.version == FORMAT_VERSION => state
+        // 版本 1 是 1.11.0~1.15.0 的格式（没有序列字段），照旧读进来：
+        // 恢复退回"当前 + 记下的下一张"那条旧语义，不丢用户进度。
+        Ok(state) if state.version == 1 || state.version == FORMAT_VERSION => state
             .screens
             .into_iter()
             .filter(|screen| !is_empty(screen))
             .collect(),
         Ok(state) => {
             log::warn!(
-                "{} 的格式版本是 {}（本程序只认识 {FORMAT_VERSION}），按「没有记忆」处理",
+                "{} 的格式版本是 {}（本程序只认识 1 与 {FORMAT_VERSION}），按「没有记忆」处理",
                 path.display(),
                 state.version
             );
@@ -131,6 +139,23 @@ mod tests {
             monitor_name: monitor.to_string(),
             current: current.map(|p| p.to_string()),
             next: next.map(|p| p.to_string()),
+            order: None,
+            plan_fingerprint: None,
+        }
+    }
+
+    fn memory_with_sequence(
+        monitor: &str,
+        current: &str,
+        order: &[&str],
+        fingerprint: &str,
+    ) -> ScreenMemory {
+        ScreenMemory {
+            monitor_name: monitor.to_string(),
+            current: Some(current.to_string()),
+            next: order.get(1).map(|p| p.to_string()),
+            order: Some(order.iter().map(|p| p.to_string()).collect()),
+            plan_fingerprint: Some(fingerprint.to_string()),
         }
     }
 
@@ -186,5 +211,39 @@ mod tests {
         let text = std::fs::read_to_string(state_path(&dir)).unwrap();
         assert!(!text.contains("DISPLAY2"), "空条目不该被写进文件：{text}");
         assert_eq!(load(&dir).len(), 1);
+    }
+
+    #[test]
+    fn the_version_1_file_still_loads_as_memory_without_a_sequence() {
+        // **升级不丢进度**：1.15.0 及之前的文件（版本 1、没有 order 字段）
+        // 读进来是"当前 + 下一张"，恢复退回旧语义。
+        let dir = temp_dir("v1-file");
+        std::fs::write(
+            state_path(&dir),
+            r#"{"version":1,"screens":[{"monitorName":"\\\\.\\DISPLAY1","current":"C:/a.jpg","next":"C:/b.jpg"}]}"#,
+        )
+        .unwrap();
+        let loaded = load(&dir);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].current.as_deref(), Some("C:/a.jpg"));
+        assert_eq!(loaded[0].next.as_deref(), Some("C:/b.jpg"));
+        assert_eq!(loaded[0].order, None, "老文件没有序列");
+        assert_eq!(loaded[0].plan_fingerprint, None);
+    }
+
+    #[test]
+    fn the_sequence_and_fingerprint_round_trip_in_version_2() {
+        // 1.16.0 的新字段：序列与指纹原样进出。
+        let dir = temp_dir("v2-file");
+        let screens = vec![memory_with_sequence(
+            r"\\.\DISPLAY1",
+            "C:/a.jpg",
+            &["C:/a.jpg", "C:/b.jpg", "C:/c.jpg"],
+            "指纹-123",
+        )];
+        save(&dir, &screens);
+        assert_eq!(load(&dir), screens);
+        let text = std::fs::read_to_string(state_path(&dir)).unwrap();
+        assert!(text.contains(r#""version": 2"#), "新写入的应当是版本 2：{text}");
     }
 }
