@@ -389,7 +389,7 @@ const fake: Record<string, unknown> = {
   startup_info: {
     // 假后端里唯一一处版本号：跟着 package.json 走，否则截图左下角
     // 会写着一个早就过去的版本，看图的人会以为自检跑的是旧构建。
-    version: "1.16.0",
+    version: "1.16.1",
     build: "2026-10-16",
     root: settingsInfo.dataRoot,
     rootSource: "program-dir",
@@ -1376,7 +1376,7 @@ function diagProbe() {
  */
 function deleteTest() {
   const button = Array.from(document.querySelectorAll<HTMLButtonElement>(".wwp-btn")).find(
-    (b) => b.textContent === "删除当前壁纸",
+    (b) => b.textContent === "删除在播",
   );
   button?.click();
   window.setTimeout(() => {
@@ -1488,8 +1488,8 @@ function screenButtonsTest() {
   // 全局与每屏的按钮在 DOM 里都是 `.wwp-btn`，因此按按钮文字分辨，
   // 再用 `.wwp-screen-actions` 兜一层确定"这是每屏那一排"。
   const allButtons = Array.from(document.querySelectorAll<HTMLElement>(".wwp-screen-actions button"));
-  const perScreenPrev = allButtons.filter((b) => (b.textContent ?? "").includes("上一张"));
-  const perScreenNext = allButtons.filter((b) => (b.textContent ?? "").includes("下一张"));
+  const perScreenPrev = allButtons.filter((b) => (b.textContent ?? "").trim() === "Last");
+  const perScreenNext = allButtons.filter((b) => (b.textContent ?? "").trim() === "Next");
   const controlButtons = Array.from(document.querySelectorAll<HTMLElement>(".wwp-control-row button"));
   const globalPrev = controlButtons.some((b) => (b.textContent ?? "").includes("上一张"));
   const globalNext = controlButtons.some((b) => (b.textContent ?? "").includes("下一张"));

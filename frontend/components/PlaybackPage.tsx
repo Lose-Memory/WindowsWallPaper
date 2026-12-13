@@ -824,10 +824,11 @@ function ScreenCard({
               {
                 className: "wwp-btn wwp-btn-quiet",
                 disabled: busy || !currentPath,
+                // 用户 2026-12 要求按钮文字用英文（与全局那对中文按钮区分开）。
                 title: TIPS.screenPrevious,
                 onClick: () => void onPreviousScreen(),
               },
-              "上一张",
+              "Last",
             )
           : null,
         showScreenButtons
@@ -839,7 +840,7 @@ function ScreenCard({
                 title: TIPS.screenNext,
                 onClick: () => void onNextScreen(),
               },
-              "下一张",
+              "Next",
             )
           : null,
         showScreenButtons
@@ -853,7 +854,8 @@ function ScreenCard({
                 title: currentPath ? TIPS.deleteWallpaper : TIPS.deleteWallpaperDisabled,
                 onClick: () => void onDeleteCurrent(),
               },
-              "删除当前壁纸",
+              // 用户 2026-12 要求："删除当前壁纸"文字太长，改成"删除在播"。
+              "删除在播",
             )
           : null,
         showScreenButtons

@@ -1262,7 +1262,7 @@ struct ManagerShared {
     switches: Arc<AtomicUsize>,
     /// 编辑检测的状态：显示器名 → 当前那张源图最近一次看到的文件状态
     /// （见 [`watch_edited_wallpapers`]）。
-    watch: std::collections::HashMap<String, FileStamp>,
+    watch: std::collections::HashMap<String, WatchState>,
 }
 
 /// 一块屏"正在显示的那张源图"的文件状态（**编辑检测**用，1.16.0）。
@@ -1272,15 +1272,71 @@ struct ManagerShared {
 /// 用户有时会在编辑器里改**正在播放**的那张图。程序检测到"当前源图被修改
 /// 且改完稳定下来"，就立刻把新图像重新设上桌面；若编辑后不再符合这块屏的
 /// 长宽比筛选（用户选定的判据），就切到序列下一张。
-struct FileStamp {
+struct WatchState {
     /// 正在盯的源图路径（换成另一张图时重新记基线）。
     path: String,
-    /// 上次看到的修改时间与大小。两者都不变才算"没动过"。
-    modified: Option<std::time::SystemTime>,
-    len: u64,
-    /// 变化之后**连续**保持不变的轮数；满 [`STABLE_ROUNDS`] 才动手。
+    /// 最近一次"据此动过手（或刚接屏）"的文件状态。
+    ///
+    /// **基线不能跟着文件变化而更新**——1.16.0 首版就在这里栽了（用户实测
+    /// "裁剪后没有变化"）：看到变化就把基线改掉的话，下一轮再比就永远是
+    /// "没变"，稳定计数永远到不了阈值，检测整个是死的。基线只在**动手之后**
+    /// 才推进；实验过程中的"新状态"单独放在 `pending` 里数轮数。
+    baseline: FileMeta,
+    /// 看到的、与基线不同的新状态；`None` = 当前没有待确认的变化。
+    pending: Option<FileMeta>,
+    /// `pending` **连续**保持不变的轮数；满 [`STABLE_ROUNDS`] 才动手。
     /// 编辑器保存经常连着写几次（或先写临时文件再改名），半截文件不该上屏。
     stable: u32,
+}
+
+/// 一次观测到的文件状态（修改时间 + 大小）。
+///
+/// 派生 `Copy` 是刻意的：这一套纯函数式推进（[`debounce_step`]）靠值传递，
+/// 不借指针，才能在无头测试里直接摆出各种序列。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileMeta {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+}
+
+impl FileMeta {
+    fn of(meta: &std::fs::Metadata) -> FileMeta {
+        FileMeta {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        }
+    }
+}
+
+/// **纯函数**：编辑检测防抖的一轮推进，判断"这一刻该不该认定编辑完成"。
+///
+/// 输入是"待确认的变更、当前看到的文件状态、已经连续稳定的轮数"：
+///
+/// - 还没有待确认的变更 → 把看到的记为待确认，从头数；
+/// - 看到的与待确认一致 → 稳定轮数 +1，满 [`STABLE_ROUNDS`] 就**认定完成**、
+///   把那份待确认交出来（调用方据此探测尺寸并刷新/切下一张）；
+/// - 看到又变了一个新状态 → 换成它重新数（编辑器还在写）。
+///
+/// 与"是否等于基线"的比较由调用方负责（基线语义见 [`WatchState::baseline`]）；
+/// 抽成纯函数是因为"几轮之后动手"这种时序用整条线程测不出来
+/// （项目里 7.27 那类教训：时间相关行为只配纯函数 + 显式状态推进）。
+fn debounce_step(
+    pending: Option<FileMeta>,
+    seen: FileMeta,
+    stable: u32,
+) -> (Option<FileMeta>, u32, Option<FileMeta>) {
+    match pending {
+        None => (Some(seen), 1, None),
+        Some(current) if current == seen => {
+            let next = stable + 1;
+            if next >= STABLE_ROUNDS {
+                (None, 0, Some(current))
+            } else {
+                (Some(current), next, None)
+            }
+        }
+        Some(_) => (Some(seen), 1, None),
+    }
 }
 
 impl ManagerShared {
@@ -1412,7 +1468,7 @@ impl Drop for SwitchGuard {
 ///    不符合就切到序列下一张；
 /// 4. 全程只读用户文件、只改壁纸，不 index 不挪文件。
 fn watch_edited_wallpapers(
-    watch: &mut std::collections::HashMap<String, FileStamp>,
+    watch: &mut std::collections::HashMap<String, WatchState>,
     playback: &Playback,
     sink: &Arc<dyn wwp_core::playback::WallpaperSink>,
 ) {
@@ -1436,35 +1492,36 @@ fn watch_edited_wallpapers(
                 continue;
             }
         };
-        let modified = meta.modified().ok();
-        let len = meta.len();
+        let seen = FileMeta::of(&meta);
 
-        let stamp = watch.entry(state.monitor_name.clone()).or_insert(FileStamp {
+        let stamp = watch.entry(state.monitor_name.clone()).or_insert(WatchState {
             path: current.clone(),
-            modified,
-            len,
+            baseline: seen,
+            pending: None,
             stable: 0,
         });
         if stamp.path != current {
             // 换了另一张图：重记基线，谈不上"编辑"。
             stamp.path = current;
-            stamp.modified = modified;
-            stamp.len = len;
+            stamp.baseline = seen;
+            stamp.pending = None;
             stamp.stable = 0;
             continue;
         }
-        if stamp.modified == modified && stamp.len == len {
-            // 没变：防抖只在**连续**不变的轮数上数。
+        if seen == stamp.baseline {
+            // 与基线一致：没变化（或变化又撤回了）。待确认的东西一起清掉。
+            stamp.pending = None;
             stamp.stable = 0;
             continue;
         }
-        stamp.modified = modified;
-        stamp.len = len;
-        stamp.stable += 1;
-        if stamp.stable < STABLE_ROUNDS {
-            continue;
-        }
-        stamp.stable = 0;
+
+        // 看到了与基线不同的状态：交给纯函数数"连续稳定几轮"。
+        let (pending, stable, act) = debounce_step(stamp.pending, seen, stamp.stable);
+        stamp.pending = pending;
+        stamp.stable = stable;
+        let Some(acted) = act else { continue };
+        // **先推基线再动手**：探测失败只记 warn，绝不再为同一份变化反复触发。
+        stamp.baseline = acted;
 
         // 已经稳定了：读头部拿新尺寸，交给引擎判定"刷新还是切下一张"。
         match wwp_core::library::probe::probe_file(&path) {
@@ -1915,6 +1972,61 @@ mod tests {
                 .any(|record| record.monitor_name.ends_with("DISPLAY3")),
             "什么都没有的屏不该进记忆"
         );
+    }
+
+    #[test]
+    fn edit_debounce_fires_only_after_three_stable_rounds() {
+        // 编辑检测的时序只能靠纯函数测（整条线程推不动时钟，见 7.27）。
+        let first = FileMeta { modified: None, len: 100 };
+        let edited = FileMeta { modified: None, len: 200 };
+
+        // 第一轮看到变化：记为待确认，绝不当场动手。
+        let (pending, stable, act) = debounce_step(None, edited, 0);
+        assert_eq!(pending, Some(edited));
+        assert_eq!(stable, 1);
+        assert_eq!(act, None, "第一轮看到变化就动手 = 半截文件上屏");
+
+        // 第二轮还是同一个状态：稳定 2，仍不动手。
+        let (pending, stable, act) = debounce_step(Some(edited), edited, 1);
+        assert_eq!(pending, Some(edited));
+        assert_eq!(stable, 2);
+        assert_eq!(act, None);
+
+        // 第三轮：认定编辑完成，把那份状态交出去。
+        let (pending, stable, act) = debounce_step(Some(edited), edited, 2);
+        assert_eq!(pending, None);
+        assert_eq!(stable, 0);
+        assert_eq!(act, Some(edited));
+        assert_eq!(act.expect("该动手了").len, 200);
+    }
+
+    #[test]
+    fn edit_debounce_restarts_when_the_file_changes_again_midway() {
+        // 编辑器还在写（又变成第三个状态）：从新状态重新数，不许拿旧状态凑数。
+        let edited = FileMeta { modified: None, len: 200 };
+        let edited_again = FileMeta { modified: None, len: 300 };
+
+        let (pending, stable, _) = debounce_step(None, edited, 0);
+        let (pending, stable, act) = debounce_step(pending, edited_again, stable);
+        assert_eq!(pending, Some(edited_again), "待确认的要换成最新见到的状态");
+        assert_eq!(stable, 1, "中途又变 = 从头数");
+        assert_eq!(act, None);
+    }
+
+    #[test]
+    fn edit_debounce_back_to_baseline_is_not_a_change() {
+        // 变化又撤回（比如编辑器保存失败回滚）：计数阶段不能当"完成"。
+        let baseline = FileMeta { modified: None, len: 100 };
+        let edited = FileMeta { modified: None, len: 200 };
+
+        let (pending, stable, act) = debounce_step(None, edited, 0);
+        assert_eq!(stable, 1);
+        // 回到基线：外层看到的 == baseline 会直接清掉待确认——这条钉的是
+        // 纯函数不把"与基线相同"误当成第三个稳定轮。
+        let (pending, stable, act) = debounce_step(pending, baseline, stable);
+        assert_eq!(pending, Some(baseline), "它只按值推进，与基线的比较在外层");
+        assert_eq!(stable, 1, "换了一份状态 = 重新数，而不是 +1");
+        assert_eq!(act, None, "回到基线本身绝不算编辑完成");
     }
 
     #[test]
