@@ -168,12 +168,14 @@ icons\（17 个：icon.ico、icon.icns 与 15 个 png）
 > 要交给别人时跑 `pwsh -File scripts\build-package.ps1 -SkipBuild -CleanData`：
 > 它连 `data/` 一起清掉，但**保留 `config/`**。
 
-**开发者本机在用的那一份不在这里**，而是另一处便携安装目录（例如
-`D:\Apps\WindowsWallPaper\`；内容与 `release\WindowsWallPaper\` 一致：exe 与
+**开发者本机在用的那一份不在这里**，而是另一处便携安装目录（实际位置是
+**`F:\b壁纸\WindowsWallPaper\`**——2026-12-13 替换 1.16.0 时确认的；
+内容与 `release\WindowsWallPaper\` 一致：exe 与
 `icons\` 同步，`config/`、`data/` 是使用者自己的）。所以"替换正在用的那一版"=
 先构建出 `release\WindowsWallPaper\`，再把 `WindowsWallPaper.exe` 与 `icons\`
 拷过去——**那一份的 `config/` 与 `data/` 不要动**。替换前要先退出程序：
-exe 被运行中的进程占着，复制会失败。
+exe 被运行中的进程占着，复制会失败。替换后可以直接把它启动（默认
+`start_minimized`，只出托盘；开了自动接管会按上次的记忆继续轮播）。
 
 **一份全新的交付配置是空的**：没有任何播放列表、没有索引。
 使用者自己新建列表——这是明确要求（"交付的时候要清掉你的测试列表"）。
