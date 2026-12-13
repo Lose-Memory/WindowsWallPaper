@@ -407,7 +407,8 @@ Enterprise / Education（本机是 Pro），还会**锁死你自己在设置里�
 
 ## 5. 辅助脚本
 
-都在 `scripts\` 下，用 `pwsh -File` 跑（`clean-cache.ps1` 是唯一放在项目根目录的，见下表）。
+都在 `scripts\` 下，用 `pwsh -File` 跑（`clean-cache.ps1` 与那个一键入口 `clean-cache.bat`
+放在项目根目录，见下表）。
 
 ### 日常用
 
@@ -415,7 +416,7 @@ Enterprise / Education（本机是 Pro），还会**锁死你自己在设置里�
 | --- | --- |
 | `build-package.ps1` | 构建并组装交付文件夹。**唯一日常需要的脚本**。见上面的「构建交付文件夹」 |
 | `make-icon.ps1` | 换图标：把一张**正方形 PNG** 放到项目根目录并命名 `app-icon.png`，跑一次这个脚本，再重新构建即可。它会生成 `src-tauri/icons/` 全套（托盘、exe 图标、磁贴图），并同步界面左上角的品牌图标。不是正方形时它会停下来说明该怎么裁 |
-| `clean-cache.ps1`（项目根目录） | 一键清理项目的**过程缓存**：`src-tauri\target\`、`dist\`、排版自检产物、`src-tauri\` 与 `release\WindowsWallPaper\` 里的运行时缓存与日志、`tmp\`。**不动**源码、`config\`、`data\index\`、`data\trash\`（回收站）、`ref\`、`release\rollback\`。`-WhatIf` 只列出不删；`-KeepTarget` 保留 Rust 编译缓存；`-IncludeNodeModules` 连依赖一起删（之后要 `bun install`）。**右键「使用 PowerShell 运行」也能跑**（脚本兼容系统自带的 5.1，不要求 pwsh 7），结束时窗口会停住等回车（`-NoPause` 跳过） |
+| `clean-cache.ps1`（项目根目录） | 一键清理项目的**过程缓存**：`src-tauri\target\`、`dist\`、排版自检产物、`src-tauri\` 与 `release\WindowsWallPaper\` 里的运行时缓存与日志、`tmp\`。**不动**源码、`config\`、`data\index\`、`data\trash\`（回收站）、`ref\`、`release\rollback\`。`-WhatIf` 只列出不删；`-KeepTarget` 保留 Rust 编译缓存；`-IncludeNodeModules` 连依赖一起删（之后要 `bun install`）。**右键「使用 PowerShell 运行」也能跑**（脚本兼容系统自带的 5.1，不要求 pwsh 7），结束时窗口会停住等回车（`-NoPause` 跳过）。**双击 `clean-cache.bat` 等价于用 pwsh 7（没有就退回 5.1）跑它**，参数原样转发（例如 `clean-cache.bat -WhatIf`） |
 
 ### 建测试环境
 

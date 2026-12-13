@@ -1053,6 +1053,7 @@ WindowsWallPaper/
 │           └── com.rs / error.rs / logfile.rs / monitors.rs / environment.rs
 ├── clean-cache.ps1            一键清理项目过程缓存（构建产物 / 运行时缓存 / 临时数据）；
 │                              **不动**源码、config\、data\index\、回收站与 ref\（见 TECHNICAL.md「辅助脚本」）
+├── clean-cache.bat            双击即跑上面那个脚本（pwsh 7 优先、退回系统 5.1），参数原样转发
 ├── scripts/                  13 个 PowerShell 脚本（含 make-icon.ps1：换图标，见第 16 节；
 │                              check-layout.ps1：排版自检，见 §9 第 1 条）
 ├── docs/
