@@ -2517,7 +2517,14 @@ pub fn playback_delete_current(
 
     // 2) 从图库索引里删掉它（尽力而为：扫描正在写同一份索引时就不跟它抢）。
     let index_note = match remove_from_index(&state, &current) {
-        Ok(()) => String::new(),
+        Ok(()) => {
+            // 索引已经少了一张 → 外壳记住的那份计划必须同步少一张。
+            // 不这样做的话，下一次任何"保存设置"（改回收站上限、改快捷键……
+            // 都算）的 reload 都会发现指纹对不上，判定"计划变了"并立刻换纸，
+            // 用户 2026-12 报的"改上限之后两屏一起换壁纸"就是这么来的。
+            state.playback.purge_path_from_plans(&current);
+            String::new()
+        }
         Err(note) => {
             log::warn!("删除壁纸：索引未同步（{note}）");
             format!("；索引未同步（{note}）")

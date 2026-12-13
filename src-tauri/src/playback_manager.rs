@@ -451,6 +451,35 @@ impl PlaybackManager {
         })
     }
 
+    /// 「删除当前壁纸」改完索引之后，把这张图从**外壳记住的那份计划**里
+    /// 也移走，返回动了多少个屏的计划。
+    ///
+    /// ## 为什么需要它（用户 2026-12 报的"改回收站上限，两屏一起换壁纸"）
+    ///
+    /// 删除同步改的是磁盘索引；而 `reload` 比对指纹时用的 before 正是这份
+    /// 计划。它若还带着那张图，下一次任何"保存设置"都会发现"计划变了"，
+    /// 重建并立刻换纸——与"上限"这个字段毫无关系，纯粹是删除留下的欠账
+    /// 被保存那一刻兑了现。
+    ///
+    /// 调度线程里各屏的选择器由 [`wwp_core::playback::Playback::forget_candidate_everywhere`]
+    /// 同步清，这份计划由这里同步清；两边都清完，指纹才与磁盘索引一致。
+    pub fn purge_path_from_plans(&self, path: &str) -> usize {
+        // 与索引比较同一个口径（`exclude::normalize`：反斜杠→斜杠、
+        // 去 `\\?\`、全小写），否则大小写差异会让这里漏删。
+        let target = wwp_core::library::exclude::normalize(path);
+        let mut plans = self.plans.lock().unwrap_or_else(|e| e.into_inner());
+        let mut touched = 0;
+        for plan in plans.iter_mut() {
+            let before = plan.candidates.len();
+            plan.candidates
+                .retain(|entry| wwp_core::library::exclude::normalize(&entry.p) != target);
+            if plan.candidates.len() != before {
+                touched += 1;
+            }
+        }
+        touched
+    }
+
     /// 告诉管理器数据与产物目录。启动时调用一次。
     pub fn set_paths(&self, data_dir: std::path::PathBuf, output_dir: std::path::PathBuf) {
         *self.data_dir.lock().unwrap_or_else(|e| e.into_inner()) = data_dir;
@@ -1610,7 +1639,13 @@ fn run_manager(
                             && value.eq_ignore_ascii_case(&path))
                     });
                 }
-                playback.forget_candidate(&monitor_name, &path);
+                // 从**所有屏**的候选里移走这张图，不只被删的这块屏——它可能
+                // 同时挂在别的屏的候选里（多屏共用图库是常态）。留它在别屏的
+                // 序列里，下一次保存设置触发的计划重建就会把"少了一张"判成
+                // "计划变了"并换纸（用户 2026-12 报的「改回收站上限，两屏一起
+                // 换壁纸」的另一半，见 `purge_path_from_plans`）。这里只清候选，
+                // 不换别的屏的纸。
+                playback.forget_candidate_everywhere(&path);
                 // 固定序列模型：`forget` 已经把位置接在旧预告上，这里把那一张
                 // 设上去（**不前进位置**，前进会跳过预告）。若无候选则照常报清。
                 let outcome = playback.apply_current(&monitor_name, &sink);
@@ -1904,6 +1939,40 @@ mod tests {
         // 空路径不该被记下来（否则界面上会显示"当前显示：空"）。
         manager.remember_shown(r"\\.\DISPLAY2", "   ");
         assert_eq!(manager.shown_for(r"\\.\DISPLAY2"), None);
+    }
+
+    #[test]
+    fn purging_a_deleted_path_keeps_the_plan_fingerprint_in_line_with_the_index() {
+        // **用户 2026-12 报的"改回收站上限，两屏一起换壁纸"的另一半。**
+        //
+        // 删除当前壁纸同步改的是**磁盘索引**；而 `reload` 比对指纹时用的
+        // "before" 正是外壳记住的这份计划。它若还带着那张图，下一次任何
+        // "保存设置"都会发现"计划变了"→ 重建 + 立刻换纸。
+        // 因此删除之后这份计划必须与索引同步：去掉它之后，指纹要与
+        // "一开始就不含它"的计划完全一致（也就是 reload 眼里"计划没变"）。
+        let manager = PlaybackManager::new();
+        *manager.plans.lock().unwrap_or_else(|e| e.into_inner()) = vec![
+            plan(r"\\.\DISPLAY1", 100, &["C:/pics/A.jpg", "C:/pics/B.jpg"]),
+            plan(r"\\.\DISPLAY2", 100, &["C:/pics/A.jpg", "C:/pics/C.jpg"]),
+        ];
+
+        // 大小写、分隔符都故意写成另一种：比较要走索引同口径的 normalize。
+        let touched = manager.purge_path_from_plans(r"C:\Pics\A.JPG");
+        assert_eq!(touched, 2, "两块屏的候选里都有它");
+
+        let plans = manager.plans.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            plan_fingerprint(&plans),
+            plan_fingerprint(&[
+                plan(r"\\.\DISPLAY1", 100, &["C:/pics/B.jpg"]),
+                plan(r"\\.\DISPLAY2", 100, &["C:/pics/C.jpg"]),
+            ]),
+            "去掉被删的图之后，指纹必须与\"本来就没有它\"一致"
+        );
+        drop(plans);
+
+        // 不在任何屏里的路径：无事发生。
+        assert_eq!(manager.purge_path_from_plans("C:/pics/不存在.jpg"), 0);
     }
 
     /// 一块屏的运行时状态快照（只填测试关心的那几个字段）。

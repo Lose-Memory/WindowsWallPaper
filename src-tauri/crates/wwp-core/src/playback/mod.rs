@@ -1119,6 +1119,37 @@ impl Playback {
             .collect()
     }
 
+    /// 把一张刚被删掉的图从**所有屏**的候选里移出去。
+    ///
+    /// ## 为什么是"所有屏"而不是让调用方逐屏来
+    ///
+    /// 「删除当前壁纸」只发生在某一块屏上，但那张图可能**同时**在别的屏的
+    /// 候选里（多屏共用图库时很常见）。只从被删的那块屏移走，别的屏的序列
+    /// 里就会留着一张已经不存在的图；下一次任何"保存设置"触发的计划重建
+    /// 会发现候选少了一张 → 判定"计划变了" → 立刻换纸（用户 2026-12 报的
+    /// "改回收站上限，两屏一起换壁纸"就是这么来的）。
+    ///
+    /// ## 只清候选，不换纸
+    ///
+    /// 换纸只有被删的那块屏发生（它走 `next_on`）；这里对其它屏只是把这张图
+    /// 移出序列（位置原地接住后一张——与 `Selector::forget` 的既有语义一致），
+    /// 屏幕内容与倒计时一个字都不动。
+    ///
+    /// 返回真的移掉了该路径的显示器名列表。
+    pub fn forget_candidate_everywhere(&self, path: &str) -> Vec<String> {
+        let mut touched = Vec::new();
+        for screen in &self.screens {
+            if screen.forget_candidate(path) {
+                log::info!(
+                    "{}：已把 {path} 移出候选（它已被删掉）",
+                    screen.plan.monitor_name
+                );
+                touched.push(screen.plan.monitor_name.clone());
+            }
+        }
+        touched
+    }
+
     /// 把一张图移出某块屏的候选（用户把它删掉了）。
     ///
     /// 返回是否真的移掉了（那张图本来就不在这块屏的候选里时为 `false`）。
@@ -2662,6 +2693,64 @@ mod tests {
             playback.next_on("screen-a", &sink_trait),
             ControlOutcome::NoCandidates
         );
+    }
+
+    #[test]
+    fn forgetting_a_deleted_image_removes_it_from_every_screens_candidates() {
+        // **用户 2026-12 报的 bug**：「删除当前壁纸」只把那张图从被删的那块屏
+        // 的候选里移走，另一块屏的序列里仍然留着它。之后任何一次"保存设置"触发
+        // 的计划重建都会发现候选少了一张 → 判定"计划变了" → 立刻换纸
+        // （他看到的"改回收站上限，两屏一起换壁纸"就是这么来的）。
+        // 这张图此时其实**同时**在两屏候选里，因此删除那一下就要从所有屏移走。
+        let (_sink, sink_trait) = RecordingSink::new();
+        let playback = Playback::new(vec![
+            plan_of("screen-a", 3600, &["C:/pics/共同_1.jpg", "C:/pics/a_2.jpg"]),
+            plan_of("screen-b", 3600, &["C:/pics/共同_1.jpg", "C:/pics/b_2.jpg"]),
+        ]);
+        playback.next_on("screen-a", &sink_trait);
+        playback.next_on("screen-b", &sink_trait);
+
+        let touched = playback.forget_candidate_everywhere("C:/pics/共同_1.jpg");
+        assert_eq!(touched, vec!["screen-a".to_string(), "screen-b".to_string()]);
+        assert_eq!(playback.states()[0].candidate_count, 1, "a 屏要少一张");
+        assert_eq!(playback.states()[1].candidate_count, 1, "b 屏要少一张");
+    }
+
+    #[test]
+    fn forgetting_a_path_touches_only_the_screens_that_had_it() {
+        let (_sink, sink_trait) = RecordingSink::new();
+        let playback = Playback::new(vec![
+            plan_of("screen-a", 3600, &["C:/pics/只有a.jpg", "C:/pics/a_2.jpg"]),
+            plan_of("screen-b", 3600, &["C:/pics/b_1.jpg", "C:/pics/b_2.jpg"]),
+        ]);
+        playback.next_on("screen-a", &sink_trait);
+        playback.next_on("screen-b", &sink_trait);
+        let b_before = playback.states()[1].clone().next;
+
+        let touched = playback.forget_candidate_everywhere("C:/pics/只有a.jpg");
+        assert_eq!(touched, vec!["screen-a".to_string()]);
+        let after = playback.states();
+        assert_eq!(after[1].candidate_count, 2, "b 屏候选一张不少");
+        assert_eq!(after[1].next, b_before, "b 屏的预告不许变");
+    }
+
+    #[test]
+    fn forgetting_a_path_elsewhere_does_not_change_what_is_showing() {
+        // 关键语义：只清候选，**不换纸**。为了候选整齐就 apply 的话，
+        // 会变成"删一张图，所有含它的屏跟着换壁纸"——比原来的 bug 更糟。
+        let (sink, sink_trait) = RecordingSink::new();
+        let playback = Playback::new(vec![plan_of(
+            "screen-a",
+            3600,
+            &["C:/pics/a_1.jpg", "C:/pics/a_2.jpg"],
+        )]);
+        playback.next_on("screen-a", &sink_trait);
+        let current = playback.current_of("screen-a").unwrap();
+        let applied_before = sink.applied_files().len();
+
+        playback.forget_candidate_everywhere(&current);
+        assert_eq!(sink.applied_files().len(), applied_before, "这次不许有任何换纸");
+        assert_eq!(playback.current_of("screen-a").as_deref(), Some(current.as_str()));
     }
 
     /// 按**指定的候选路径**造一块屏的计划（`plan` 是按数量自动生成的，
