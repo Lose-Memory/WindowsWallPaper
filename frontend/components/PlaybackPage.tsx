@@ -519,6 +519,8 @@ function ScreenCard({
   const [aspectMax, setAspectMax] = React.useState(saved?.aspectMax?.toString() ?? "");
   const [nsfwPath, setSafePath] = React.useState(saved?.nsfwWallpaper ?? "");
   const [singlePath, setSinglePath] = React.useState(saved?.singleImage ?? "");
+  // 物理裁剪/恢复之后让预览缩略图与偏移重新取一次（同一路径内容变了）。
+  const [refreshKey] = React.useState(0);
 
   // 后端返回新设置后同步输入框，避免显示与磁盘上的值不一致。
   React.useEffect(() => {
@@ -893,6 +895,14 @@ function ScreenCard({
         path: currentPath || null,
         placeholder: "尚未换过",
         tip: currentPath ? TIPS.currentDisplay : TIPS.currentDisplayEmpty,
+        monitorName: binding.monitorName,
+        screenWidth: binding.width,
+        screenHeight: binding.height,
+        fitMode: playlist?.fitMode ?? "fill",
+        applyOnChange: showScreenButtons,
+        interactive: !nsfw,
+        refreshKey,
+        notify,
         // 点缩略图 = 用系统默认看图程序打开这张图（用户 2026-10 时这里是复制
         // 路径，1.11.0 改成"打开看"）。
         onOpen: currentPath ? () => void openCurrent() : undefined,
@@ -908,6 +918,15 @@ function ScreenCard({
         path: nextPath || null,
         placeholder: nextPlaceholder,
         tip: nextTip,
+        monitorName: binding.monitorName,
+        screenWidth: binding.width,
+        screenHeight: binding.height,
+        fitMode: playlist?.fitMode ?? "fill",
+        // 拖「下一张」框只调整它的显示范围并记住，桌面不动（用户 1.17.0 选定）。
+        applyOnChange: false,
+        interactive: !nsfw,
+        refreshKey,
+        notify,
         // 点缩略图 = 立刻把**这块屏**切到这一张（用户 2026-10 的要求）。
         // 只有真有下一张时才给回调；固定单图/NSFW 模式/轮播没跑/筛完没图时
         // 这一格显示的是占位说明，给了回调也切不动。

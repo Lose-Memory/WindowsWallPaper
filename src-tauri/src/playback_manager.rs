@@ -57,6 +57,9 @@ pub enum PlaybackCommand {
     /// 因为那两步很快且失败必须立刻告诉用户；这一步要动 [`Playback`] 与解码，
     /// 只能在调度线程里做。
     ForgetAndNext { monitor_name: String, path: String },
+    /// 按最新取景偏移重画某块屏的当前壁纸（拖动/滚轮预览框时用）。
+    /// 不换图、不动倒计时与「已切换几次」，只是重新裁切同一张源图。
+    RepositionCurrent { monitor_name: String },
     /// 按新计划**局部**重建：计划没变的屏原地留用，只有真的变了的屏换纸。
     ///
     /// ## 为什么必须由调度线程来做（用户 2026-10 报的 bug）
@@ -297,6 +300,11 @@ pub struct PlaybackManager {
     /// 清理轮播产物（`forget_slots`）必须等换纸线程把文件写完再删，
     /// 否则删掉的是它刚写了一半的目标文件。这个计数就是为那一次等待准备的。
     switches: Arc<AtomicUsize>,
+    /// 每屏每图的取景偏移（`data/image-offsets.json`）。
+    ///
+    /// 与调度线程共享同一份（见 `spawn_scheduler` 的 `DesktopSink::with_offsets`），
+    /// 命令层写入后，正在跑的调度线程下一次换纸/重画会立刻读到新值。
+    offsets: Arc<wwp_core::offset::OffsetStore>,
 }
 
 impl PlaybackManager {
@@ -318,7 +326,13 @@ impl PlaybackManager {
             memory_override: Mutex::new(None),
             last_memory: Arc::new(Mutex::new(Vec::new())),
             switches: Arc::new(AtomicUsize::new(0)),
+            offsets: Arc::new(wwp_core::offset::OffsetStore::new()),
         }
+    }
+
+    /// 取景偏移表（命令层读写、以及 `DesktopSink` 取景共用这一份）。
+    pub fn offsets(&self) -> Arc<wwp_core::offset::OffsetStore> {
+        Arc::clone(&self.offsets)
     }
 
     /// 记下"这块屏现在显示的是哪张源图"。
@@ -482,6 +496,8 @@ impl PlaybackManager {
 
     /// 告诉管理器数据与产物目录。启动时调用一次。
     pub fn set_paths(&self, data_dir: std::path::PathBuf, output_dir: std::path::PathBuf) {
+        // 取景偏移文件在 data/ 下：重扫图库、重载播放列表、重启都还在。
+        self.offsets.attach(data_dir.join("image-offsets.json"));
         *self.data_dir.lock().unwrap_or_else(|e| e.into_inner()) = data_dir;
         *self.output_dir.lock().unwrap_or_else(|e| e.into_inner()) = output_dir;
     }
@@ -754,7 +770,11 @@ impl PlaybackManager {
         startup: Startup,
     ) -> Result<(), String> {
         let output_dir = self.output_dir();
-        let sink = Arc::new(DesktopSink::new(self.bindings(), output_dir));
+        let sink = Arc::new(DesktopSink::with_offsets(
+            self.bindings(),
+            output_dir,
+            Arc::clone(&self.offsets),
+        ));
         let sink: Arc<dyn wwp_core::playback::WallpaperSink> = sink;
         let playback = Playback::new(plans);
 
@@ -946,6 +966,16 @@ impl PlaybackManager {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         log::info!("轮播已停止（未改动你的壁纸）");
+    }
+
+    /// 按当前偏移重画某块屏的当前壁纸（拖预览框时实时联动）。
+    ///
+    /// 轮播没在跑时返回「轮播未在运行」——偏移已经由命令层保存，下次启动/换纸时
+    /// 自然生效；只负责把这条指令交给正在跑的调度线程。
+    pub fn reposition_current(&self, monitor_name: &str) -> Result<(), String> {
+        self.send(PlaybackCommand::RepositionCurrent {
+            monitor_name: monitor_name.to_string(),
+        })
     }
 
     /// 单独暂停/继续某一块屏。
@@ -1626,6 +1656,16 @@ fn run_manager(
                 // 与 NextScreen 同一个道理：只退这一块屏。
                 let outcome = playback.previous_on(&monitor_name, &sink);
                 log_outcomes(&[(monitor_name.clone(), outcome)]);
+                *shared.screens.lock().unwrap_or_else(|e| e.into_inner()) = playback.states();
+            }
+            Some(PlaybackCommand::RepositionCurrent { monitor_name }) => {
+                // 只重画当前这张（不换序列、不动倒计时）；拖得很快时旧请求
+                // 可能晚到，但界面与偏移表都以最后一次为准，重画出来的就是最新位置。
+                let outcome = playback.reposition_current(&monitor_name, &sink);
+                match outcome {
+                    ControlOutcome::Applied => {}
+                    other => log_outcomes(&[(monitor_name.clone(), other)]),
+                }
                 *shared.screens.lock().unwrap_or_else(|e| e.into_inner()) = playback.states();
             }
             Some(PlaybackCommand::ForgetAndNext { monitor_name, path }) => {

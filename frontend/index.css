@@ -1063,6 +1063,7 @@ select.wwp-input option:checked {
 }
 
 .wwp-shot-frame {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1082,6 +1083,25 @@ select.wwp-input option:checked {
   height: 100%;
   /* contain：竖图/横图都完整显示（见上面那段说明）。 */
   object-fit: contain;
+}
+
+/* 「实际屏幕显示范围」框（1.17.0）：淡虚线，不抢缩略图的戏。
+ * 只有 Fill 且图片比例与屏幕不同、有移动余量时才能拖/滚轮。 */
+.wwp-shot-range {
+  position: absolute;
+  box-sizing: border-box;
+  border: 1px dashed rgb(255 255 255 / 0.72);
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 0.28);
+  pointer-events: none;
+}
+.wwp-shot-range-movable {
+  pointer-events: auto;
+  cursor: grab;
+  touch-action: none;
+}
+.wwp-shot-range-dragging {
+  cursor: grabbing;
+  border-color: var(--wwp-accent);
 }
 
 .wwp-shot-empty {

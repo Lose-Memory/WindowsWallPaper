@@ -398,6 +398,12 @@ export interface BindingView {
   singleImage: boolean;
 }
 
+/** 某屏某图的取景偏移（0.5 = 居中，0 = 左/上，1 = 右/下）。 */
+export interface ImageOffset {
+  x: number;
+  y: number;
+}
+
 export interface PlaybackStatus {
   running: boolean;
   paused: boolean;
@@ -644,6 +650,27 @@ export const api = {
    * 轮播状态每秒轮询一次，但路径不变时不会重复调用这个命令。
    */
   wallpaperThumbnail: (path: string) => invoke<string>("wallpaper_thumbnail", { path }),
+  /** 读某屏某图的取景偏移（没有记录时返回 0.5 / 0.5）。 */
+  wallpaperOffsetGet: (monitorName: string, path: string) =>
+    invoke<ImageOffset>("wallpaper_offset_get", { monitorName, path }),
+  /**
+   * 写取景偏移；`applyNow` 为真时后端立刻按新偏移重画该屏当前壁纸
+   * （拖「当前显示」框走这里；「下一张」框传 false，桌面不动）。
+   */
+  wallpaperOffsetSet: (
+    monitorName: string,
+    path: string,
+    offsetX: number,
+    offsetY: number,
+    applyNow: boolean,
+  ) =>
+    invoke<ImageOffset>("wallpaper_offset_set", {
+      monitorName,
+      path,
+      offsetX,
+      offsetY,
+      applyNow,
+    }),
   /**
    * 把一段文本写进系统剪贴板。
    *

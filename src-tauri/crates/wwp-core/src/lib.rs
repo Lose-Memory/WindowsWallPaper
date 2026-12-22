@@ -37,6 +37,8 @@ pub mod info;
 pub mod library;
 pub mod logfile;
 pub mod monitors;
+/// 每屏每图的取景偏移：Fill 裁切选择看源图哪一块（1.17.0）。
+pub mod offset;
 pub mod paths;
 /// 交给系统去"打开这个文件"（按扩展名的默认关联程序）。
 /// 回收站里点缩略图就用它，与打开**目录**的 `commands::open_folder` 不是一件事。

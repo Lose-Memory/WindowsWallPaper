@@ -33,6 +33,7 @@ use image::imageops::FilterType;
 use serde::{Deserialize, Serialize};
 
 use crate::config::FitMode;
+use crate::offset::ImageOffset;
 use crate::{Error, Result};
 
 /// 准备一张壁纸的结果。
@@ -61,6 +62,29 @@ pub fn prepare(
     fit: FitMode,
     orientation: u16,
 ) -> Result<Prepared> {
+    prepare_with_offset(
+        source,
+        destination,
+        target_width,
+        target_height,
+        fit,
+        orientation,
+        ImageOffset::default(),
+    )
+}
+
+/// 与 [`prepare`] 相同，但 Fill 裁切按 `offset` 取景（默认居中）。
+///
+/// 偏移只对 Fill 有意义：其他填充方式要么显示整图、要么拉伸，画面不会被裁掉。
+pub fn prepare_with_offset(
+    source: &Path,
+    destination: &Path,
+    target_width: u32,
+    target_height: u32,
+    fit: FitMode,
+    orientation: u16,
+    offset: ImageOffset,
+) -> Result<Prepared> {
     if target_width == 0 || target_height == 0 {
         return Err(Error::config(
             "无法准备壁纸",
@@ -75,7 +99,7 @@ pub fn prepare(
     }
 
     let image = load_with_orientation(source, orientation)?;
-    let canvas = fit_for_screen(&image, target_width, target_height, fit);
+    let canvas = fit_for_screen_with_offset(&image, target_width, target_height, fit, offset);
 
     write_atomically(destination, &canvas)?;
 
@@ -153,19 +177,20 @@ fn write_atomically(destination: &Path, canvas: &image::RgbImage) -> Result<()> 
 /// 与 [`fit_to_canvas`] 的差别只有 `Fill`：这里优先走
 /// "在重采样器内部直接按目标长宽比取源图区域"（见 [`resize_fill_simd`]），
 /// 不再先放大到覆盖画布再裁掉多余部分。标量回退路径与原实现一致。
-fn fit_for_screen(
+fn fit_for_screen_with_offset(
     source: &image::RgbImage,
     target_width: u32,
     target_height: u32,
     fit: FitMode,
+    offset: ImageOffset,
 ) -> image::RgbImage {
     if fit == FitMode::Fill {
-        if let Some(filled) = resize_fill_simd(source, target_width, target_height) {
+        if let Some(filled) = resize_fill_simd_with_offset(source, target_width, target_height, offset) {
             return filled;
         }
         log::debug!("Fill 的 SIMD 路径不可用，退回标量实现");
     }
-    fit_to_canvas(source, target_width, target_height, fit)
+    fit_to_canvas_with_offset(source, target_width, target_height, fit, offset)
 }
 
 /// 读取并应用 EXIF 方向。
@@ -216,6 +241,23 @@ pub fn fit_to_canvas(
     target_height: u32,
     fit: FitMode,
 ) -> image::RgbImage {
+    fit_to_canvas_with_offset(
+        source,
+        target_width,
+        target_height,
+        fit,
+        ImageOffset::default(),
+    )
+}
+
+/// 与 [`fit_to_canvas`] 相同，但 Fill 裁切按 `offset` 选择溢出量里的哪一块。
+pub fn fit_to_canvas_with_offset(
+    source: &image::RgbImage,
+    target_width: u32,
+    target_height: u32,
+    fit: FitMode,
+    offset: ImageOffset,
+) -> image::RgbImage {
     let (source_width, source_height) = source.dimensions();
     if source_width == 0 || source_height == 0 {
         return image::RgbImage::new(target_width, target_height);
@@ -255,7 +297,7 @@ pub fn fit_to_canvas(
         }
 
         FitMode::Fill => {
-            // 裁切填满：等比放大到覆盖画布，再从中心裁出目标尺寸。
+            // 裁切填满：等比放大到覆盖画布，再按偏移量从溢出区域里裁出目标尺寸。
             let scale = f64::max(
                 target_width as f64 / source_width as f64,
                 target_height as f64 / source_height as f64,
@@ -263,9 +305,12 @@ pub fn fit_to_canvas(
             let width = ((source_width as f64 * scale).round() as u32).max(target_width);
             let height = ((source_height as f64 * scale).round() as u32).max(target_height);
             let resized = resize_exact(source, width, height);
-            let offset_x = ((width - target_width) / 2) as i64;
-            let offset_y = ((height - target_height) / 2) as i64;
-            image::imageops::crop_imm(&resized, offset_x as u32, offset_y as u32, target_width, target_height)
+            let offset = offset.clamped();
+            let free_x = width - target_width;
+            let free_y = height - target_height;
+            let offset_x = ((free_x as f64 * offset.x).round() as u32).min(free_x);
+            let offset_y = ((free_y as f64 * offset.y).round() as u32).min(free_y);
+            image::imageops::crop_imm(&resized, offset_x, offset_y, target_width, target_height)
                 .to_image()
         }
     }
@@ -315,18 +360,33 @@ fn resize_exact(source: &image::RgbImage, width: u32, height: u32) -> image::Rgb
 ///
 /// `fit_into_destination` 的语义与"裁切填满"完全一致：按目标长宽比在源图上
 /// 居中取最大区域，再缩放到目标尺寸。
+#[cfg(test)]
 fn resize_fill_simd(
     source: &image::RgbImage,
     target_width: u32,
     target_height: u32,
 ) -> Option<image::RgbImage> {
+    resize_fill_simd_with_offset(source, target_width, target_height, ImageOffset::default())
+}
+
+/// Fill 的 SIMD 路径，按 `offset` 指定取景位置。
+///
+/// `fit_into_destination(Some((x, y)))` 里的 (x, y) 就是"溢出量里的相对位置"：
+/// 0.5 居中，0 贴左/上，1 贴右/下——与 [`ImageOffset`] 的口径一致。
+fn resize_fill_simd_with_offset(
+    source: &image::RgbImage,
+    target_width: u32,
+    target_height: u32,
+    offset: ImageOffset,
+) -> Option<image::RgbImage> {
     use fast_image_resize::ResizeOptions;
 
+    let offset = offset.clamped();
     resize_simd(
         source,
         target_width,
         target_height,
-        Some(ResizeOptions::new().fit_into_destination(Some((0.5, 0.5)))),
+        Some(ResizeOptions::new().fit_into_destination(Some((offset.x, offset.y)))),
     )
 }
 
@@ -409,6 +469,100 @@ mod tests {
         let source = solid(1000, 500, [255, 0, 0]);
         let out = fit_to_canvas(&source, 400, 400, FitMode::Fill);
         assert_eq!(out.dimensions(), (400, 400));
+    }
+
+    /// 左/中/右三段纯色的 3:1 图。放进 1:1 画布时每次只会看到其中一段。
+    fn three_bands() -> image::RgbImage {
+        image::RgbImage::from_fn(300, 100, |x, _| {
+            if x < 100 {
+                image::Rgb([255, 0, 0])
+            } else if x < 200 {
+                image::Rgb([0, 255, 0])
+            } else {
+                image::Rgb([0, 0, 255])
+            }
+        })
+    }
+
+    #[test]
+    fn fill_with_offset_selects_left_center_right_region() {
+        let source = three_bands();
+        let left = fit_to_canvas_with_offset(&source, 100, 100, FitMode::Fill, ImageOffset { x: 0.0, y: 0.5 });
+        let center = fit_to_canvas_with_offset(&source, 100, 100, FitMode::Fill, ImageOffset { x: 0.5, y: 0.5 });
+        let right = fit_to_canvas_with_offset(&source, 100, 100, FitMode::Fill, ImageOffset { x: 1.0, y: 0.5 });
+        assert_eq!(left.get_pixel(50, 50).0, [255, 0, 0], "偏移 0 应看最左一段");
+        assert_eq!(center.get_pixel(50, 50).0, [0, 255, 0], "偏移 0.5 应看中间一段");
+        assert_eq!(right.get_pixel(50, 50).0, [0, 0, 255], "偏移 1 应看最右一段");
+    }
+
+    #[test]
+    fn fill_with_offset_works_vertically() {
+        // 1:3 的竖向三段图放进 1:1：偏移 y 选上/中/下。
+        let source = image::RgbImage::from_fn(100, 300, |_, y| {
+            if y < 100 {
+                image::Rgb([255, 0, 0])
+            } else if y < 200 {
+                image::Rgb([0, 255, 0])
+            } else {
+                image::Rgb([0, 0, 255])
+            }
+        });
+        let top = fit_to_canvas_with_offset(&source, 100, 100, FitMode::Fill, ImageOffset { x: 0.5, y: 0.0 });
+        let bottom = fit_to_canvas_with_offset(&source, 100, 100, FitMode::Fill, ImageOffset { x: 0.5, y: 1.0 });
+        assert_eq!(top.get_pixel(50, 50).0, [255, 0, 0]);
+        assert_eq!(bottom.get_pixel(50, 50).0, [0, 0, 255]);
+    }
+
+    #[test]
+    fn fast_fill_path_honors_offset_too() {
+        // SIMD 路径（生产路径）必须与标量路径选同一块区域；否则预览里拖对了、
+        // 桌面上却切到别处。
+        let source = three_bands();
+        for (offset, expected) in [
+            (ImageOffset { x: 0.0, y: 0.5 }, [255u8, 0, 0]),
+            (ImageOffset { x: 0.5, y: 0.5 }, [0, 255, 0]),
+            (ImageOffset { x: 1.0, y: 0.5 }, [0, 0, 255]),
+        ] {
+            let fast = resize_fill_simd_with_offset(&source, 100, 100, offset)
+                .expect("SIMD 路径应当可用");
+            assert_eq!(fast.get_pixel(50, 50).0, expected);
+        }
+    }
+
+    #[test]
+    fn prepare_with_offset_changes_the_written_wallpaper() {
+        let src_dir = temp_dir("offset-src");
+        let out_dir = temp_dir("offset-out");
+        let source = src_dir.join("bands.png");
+        three_bands().save_with_format(&source, image::ImageFormat::Png).unwrap();
+        let destination = out_dir.join("DISPLAY1-0.bmp");
+
+        prepare_with_offset(
+            &source,
+            &destination,
+            100,
+            100,
+            FitMode::Fill,
+            1,
+            ImageOffset { x: 0.0, y: 0.5 },
+        )
+        .unwrap();
+        assert_eq!(image::open(&destination).unwrap().to_rgb8().get_pixel(50, 50).0, [255, 0, 0]);
+
+        prepare_with_offset(
+            &source,
+            &destination,
+            100,
+            100,
+            FitMode::Fill,
+            1,
+            ImageOffset { x: 1.0, y: 0.5 },
+        )
+        .unwrap();
+        assert_eq!(image::open(&destination).unwrap().to_rgb8().get_pixel(50, 50).0, [0, 0, 255]);
+
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&out_dir);
     }
 
     #[test]

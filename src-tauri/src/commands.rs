@@ -249,6 +249,43 @@ pub fn window_metrics(window: tauri::Window) -> Result<WindowMetrics, String> {
     })
 }
 
+/// 读某屏某图的取景偏移（没有记录时返回居中 0.5/0.5）。
+#[tauri::command]
+pub fn wallpaper_offset_get(
+    state: State<'_, AppState>,
+    monitor_name: String,
+    path: String,
+) -> wwp_core::offset::ImageOffset {
+    state.playback.offsets().get(&monitor_name, &path)
+}
+
+/// 写某屏某图的取景偏移；`apply_now` 为真时立刻按新偏移重画当前壁纸。
+///
+/// 预览框拖动/滚轮走这里。偏移写进独立的 `data/image-offsets.json`，
+/// 不碰原图、不碰设置与播放列表（重扫/重载都不丢）。
+#[tauri::command]
+pub fn wallpaper_offset_set(
+    state: State<'_, AppState>,
+    monitor_name: String,
+    path: String,
+    offset_x: f64,
+    offset_y: f64,
+    apply_now: bool,
+) -> Result<wwp_core::offset::ImageOffset, String> {
+    let saved = state.playback.offsets().set(
+        &monitor_name,
+        &path,
+        wwp_core::offset::ImageOffset::new(offset_x, offset_y),
+    )?;
+    if apply_now {
+        // 轮播没在跑/固定单图时只存偏移（下次换纸/加载时生效），不算错误。
+        if let Err(error) = state.playback.reposition_current(&monitor_name) {
+            log::debug!("侧栏/预览实时重画跳过（{monitor_name}）：{error}");
+        }
+    }
+    Ok(saved)
+}
+
 /// 一张**壁纸**的缩略图（data URL，直接给 `<img src>` 用）。
 ///
 /// 播放页每块屏的「当前显示 / 下一张」两格预览用它（用户 2026-10 的要求：

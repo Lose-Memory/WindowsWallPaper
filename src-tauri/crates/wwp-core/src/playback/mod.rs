@@ -1210,6 +1210,28 @@ impl Playback {
         outcome
     }
 
+    /// 按新的取景偏移**重画**当前这张图（1.17.0 预览框拖动/滚轮用）。
+    ///
+    /// 与 [`Playback::refresh_edited`] 走同一个 `Direction::Refresh`：不前进序列、
+    /// 不计入「已切换几次」、不动倒计时；区别只是**不**重置倒计时，也不检查筛选——
+    /// 用户只是在调这张图看哪一块，不是换了一张。
+    ///
+    /// 固定单图的屏直接返回 `FixedImage`：它不经过选择器（单图应用是独立路径），
+    /// 由外壳保存偏移即可，重新加载/重启时自然按新偏移生成。
+    pub fn reposition_current(
+        &self,
+        monitor_name: &str,
+        sink: &Arc<dyn WallpaperSink>,
+    ) -> ControlOutcome {
+        let Some(screen) = self.find(monitor_name) else {
+            return ControlOutcome::UnknownScreen;
+        };
+        if screen.plan.is_static_image() {
+            return ControlOutcome::FixedImage;
+        }
+        advance(screen, sink, Direction::Refresh, None)
+    }
+
     /// **用户编辑了正在播放的那张图**（文件变了、探测到新尺寸）之后走这里：
     ///
     /// - 新尺寸还落在这块屏的长宽比筛选区间里（用户 2026-12 选定的判据：
@@ -1601,6 +1623,39 @@ mod tests {
             order: None,
             plan_fingerprint: None,
         }
+    }
+
+    #[test]
+    fn reposition_current_redraws_same_image_without_advancing_or_resetting_timer() {
+        let (sink, sink_trait) = RecordingSink::new();
+        let playback = Playback::new(vec![plan("screen-a", 3600, 4)]);
+        let first = playback.next_on("screen-a", &sink_trait);
+        assert_eq!(first, ControlOutcome::Applied);
+        // 把倒计时摆到一个"还剩 100 秒"的位置，便于分辨有没有被重置回 3600 秒。
+        set_due(&playback, "screen-a", Instant::now() + Duration::from_secs(100));
+        let before = state_of(&playback, "screen-a");
+
+        let outcome = playback.reposition_current("screen-a", &sink_trait);
+        assert_eq!(outcome, ControlOutcome::Applied);
+        let files = sink.applied_files();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[1], files[0], "重画必须还是同一张源图");
+        let after = state_of(&playback, "screen-a");
+        assert_eq!(after.current, before.current);
+        assert_eq!(after.next, before.next, "序列位置与预告都不能变");
+        assert_eq!(after.changes, before.changes, "只调取景，不算切换了一次");
+        assert!(
+            after.next_in_seconds <= 100 && after.next_in_seconds >= 95,
+            "倒计时不该被重置，实际 {} 秒",
+            after.next_in_seconds
+        );
+
+        // 固定单图的屏不经过选择器：不重画（偏移由外壳保存，下次加载生效）。
+        let static_playback = Playback::new(vec![static_plan("fixed", "C:/pics/single.png")]);
+        assert_eq!(
+            static_playback.reposition_current("fixed", &sink_trait),
+            ControlOutcome::FixedImage
+        );
     }
 
     #[test]

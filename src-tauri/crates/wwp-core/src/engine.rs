@@ -23,7 +23,9 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+use crate::offset::{ImageOffset, OffsetStore};
 
 use crate::config::FitMode;
 use crate::image_prep;
@@ -183,6 +185,8 @@ pub struct DesktopSink {
     /// 记下来有两个用途：切回静态图时要停掉它；
     /// 以及连续选中同一个视频时不必重启（重启会跳回第 0 帧）。
     playing_video: Mutex<HashMap<String, PathBuf>>,
+    /// 每屏每图的取景偏移（`None` = 全部居中；测试与 NSFW 预解码使用）。
+    offsets: Option<Arc<OffsetStore>>,
 }
 
 impl DesktopSink {
@@ -209,7 +213,28 @@ impl DesktopSink {
             position_prepared: Mutex::new(false),
             video,
             playing_video: Mutex::new(HashMap::new()),
+            offsets: None,
         }
+    }
+
+    /// 构造一个会按 `data/image-offsets.json` 取景的 sink（1.17.0）。
+    ///
+    /// 不传时全部居中——单元测试与 NSFW 预解码不需要偏移。
+    pub fn with_offsets(
+        bindings: Vec<ScreenBinding>,
+        output_dir: PathBuf,
+        offsets: Arc<OffsetStore>,
+    ) -> DesktopSink {
+        let mut sink = DesktopSink::new(bindings, output_dir);
+        sink.offsets = Some(offsets);
+        sink
+    }
+
+    fn offset_for(&self, monitor_name: &str, source: &Path) -> ImageOffset {
+        self.offsets
+            .as_ref()
+            .map(|store| store.get(monitor_name, &source.to_string_lossy()))
+            .unwrap_or_default()
     }
 
     /// 设置某块屏的填充方式。下一次换纸生效。
@@ -309,9 +334,11 @@ impl DesktopSink {
         let Some(binding) = self.bindings.get(monitor_name) else {
             return Err(format!("找不到显示器 {monitor_name} 的设备路径"));
         };
+        let offset = self.offset_for(monitor_name, source);
 
         let record = source_record_path(&destination);
-        if reuse_if_fresh(source, &destination).unwrap_or(false)
+        if offset.is_center()
+            && reuse_if_fresh(source, &destination).unwrap_or(false)
             && record_matches(&record, source)
         {
             log::debug!("{monitor_name} 的{what}命中已有产物（且确实是这张源图做的）");
@@ -323,13 +350,14 @@ impl DesktopSink {
             _ => 1,
         };
 
-        let prepared = image_prep::prepare(
+        let prepared = image_prep::prepare_with_offset(
             source,
             &destination,
             binding.width,
             binding.height,
             fit,
             orientation,
+            offset,
         )
         .map_err(|e| format!("准备{what}失败：{e}"))?;
         // 产物写好了才记来源：记录先写而产物失败的话，下次会误以为缓存有效。
@@ -578,13 +606,15 @@ impl WallpaperSink for DesktopSink {
         };
 
         let destination = self.take_destination(monitor_name);
-        let prepared = image_prep::prepare(
+        let offset = self.offset_for(monitor_name, file);
+        let prepared = image_prep::prepare_with_offset(
             file,
             &destination,
             binding.width,
             binding.height,
             fit,
             orientation,
+            offset,
         )
         .map_err(|e| format!("准备壁纸图像失败：{e}"))?;
 

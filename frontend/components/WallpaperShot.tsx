@@ -1,6 +1,92 @@
 import React from "react";
-import { api } from "../api";
+import { api, type ImageOffset } from "../api";
 import { Tooltip } from "./Tooltip";
+
+/** 预览框里的几何：图片内容在框中的位置 + 实际屏幕显示范围（1.17.0）。 */
+interface RangeGeometry {
+  content: { left: number; top: number; width: number; height: number };
+  range: { left: number; top: number; width: number; height: number };
+  /** 水平/垂直溢出比例（0 = 该方向没有可移动余量）。 */
+  freeX: number;
+  freeY: number;
+  movable: boolean;
+}
+
+const clampOffset = (value: number) => Math.min(1, Math.max(0, value));
+
+/**
+ * 计算「实际屏幕显示范围」框的位置。
+ *
+ * 预览框固定 16:9、图片按 contain 完整显示；屏幕实际显示的是 Fill 裁切后
+ * 的一块，长宽比 = 屏幕分辨率（横屏 16:9、竖屏 9:16）。偏移量 0.5 居中，
+ * 0/1 贴左/右（或上/下），与后端 `wwp_core::offset` 同一套语义。
+ */
+export function computeRangeGeometry(
+  frameWidth: number,
+  frameHeight: number,
+  imageWidth: number,
+  imageHeight: number,
+  screenWidth: number,
+  screenHeight: number,
+  fitMode: string,
+  offset: ImageOffset,
+): RangeGeometry | null {
+  if (
+    frameWidth <= 0 ||
+    frameHeight <= 0 ||
+    imageWidth <= 0 ||
+    imageHeight <= 0 ||
+    screenWidth <= 0 ||
+    screenHeight <= 0
+  ) {
+    return null;
+  }
+  const frameAspect = frameWidth / frameHeight;
+  const imageAspect = imageWidth / imageHeight;
+  let contentWidth: number;
+  let contentHeight: number;
+  if (imageAspect > frameAspect) {
+    contentWidth = frameWidth;
+    contentHeight = frameWidth / imageAspect;
+  } else {
+    contentHeight = frameHeight;
+    contentWidth = frameHeight * imageAspect;
+  }
+  const content = {
+    left: (frameWidth - contentWidth) / 2,
+    top: (frameHeight - contentHeight) / 2,
+    width: contentWidth,
+    height: contentHeight,
+  };
+
+  let visibleWidthFraction = 1;
+  let visibleHeightFraction = 1;
+  const screenAspect = screenWidth / screenHeight;
+  if (fitMode === "fill") {
+    if (imageAspect > screenAspect) {
+      visibleWidthFraction = screenAspect / imageAspect;
+    } else if (imageAspect < screenAspect) {
+      visibleHeightFraction = imageAspect / screenAspect;
+    }
+  }
+  const freeX = Math.max(0, 1 - visibleWidthFraction);
+  const freeY = Math.max(0, 1 - visibleHeightFraction);
+  const x = clampOffset(offset.x);
+  const y = clampOffset(offset.y);
+  const range = {
+    left: content.left + content.width * freeX * x,
+    top: content.top + content.height * freeY * y,
+    width: content.width * visibleWidthFraction,
+    height: content.height * visibleHeightFraction,
+  };
+  return {
+    content,
+    range,
+    freeX,
+    freeY,
+    movable: fitMode === "fill" && (freeX > 1e-6 || freeY > 1e-6),
+  };
+}
 
 /**
  * 一张壁纸的预览格：缩略图 + 一行路径。
@@ -37,6 +123,14 @@ export function WallpaperShot({
   path,
   placeholder,
   tip,
+  monitorName,
+  screenWidth,
+  screenHeight,
+  fitMode,
+  applyOnChange,
+  interactive,
+  refreshKey,
+  notify,
   onOpen,
   onReveal,
   onCopyName,
@@ -59,6 +153,21 @@ export function WallpaperShot({
   placeholder: string;
   /** 悬浮在这格上时的说明（整段文字，见 `tooltip-texts.ts`）。 */
   tip?: string;
+  /** 这块屏的真实显示器名（取景偏移按「屏幕 + 图片」存）。 */
+  monitorName?: string;
+  /** 这块屏的物理分辨率（决定实际显示范围的比例）。 */
+  screenWidth?: number;
+  screenHeight?: number;
+  /** 当前播放列表的填充方式（只有 fill 会裁切、可移动）。 */
+  fitMode?: string;
+  /** 拖框/滚轮时是否立刻重画桌面（「当前显示」为真，「下一张」为假）。 */
+  applyOnChange?: boolean;
+  /** 是否允许拖动/滚轮（NSFW 模式等不显示当前轮播图时关闭）。 */
+  interactive?: boolean;
+  /** 变化时重新读取偏移（物理裁剪后偏移被重置，需要刷新）。 */
+  refreshKey?: number;
+  /** 保存偏移失败时浮出来的提示。 */
+  notify?: (text: string, kind?: "ok" | "error") => void;
   /**
    * 单击**缩略图那张图**时做什么（用户 2026-10 的追加要求，见下面的说明）：
    *
@@ -83,7 +192,205 @@ export function WallpaperShot({
    */
   onCopyName?: () => void;
 }) {
-  const shot = useThumbnail(path);
+  const shot = useThumbnail(path, refreshKey);
+  const frameRef = React.useRef<HTMLDivElement | null>(null);
+  const [frameSize, setFrameSize] = React.useState({ width: 0, height: 0 });
+  const [imageSize, setImageSize] = React.useState<{
+    url: string;
+    width: number;
+    height: number;
+  } | null>(null);
+  const [offset, setOffset] = React.useState<ImageOffset>({ x: 0.5, y: 0.5 });
+  const [dragging, setDragging] = React.useState(false);
+  const offsetRef = React.useRef<ImageOffset>(offset);
+  const dragRef = React.useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    startOffset: ImageOffset;
+    freeX: number;
+    freeY: number;
+    contentWidth: number;
+    contentHeight: number;
+  } | null>(null);
+  const sendRef = React.useRef<{
+    timer: number | null;
+    inFlight: boolean;
+    pending: ImageOffset | null;
+  }>({ timer: null, inFlight: false, pending: null });
+
+  // 观察预览框的实际尺寸（窗口缩放/布局变化时框也跟着变）。
+  React.useEffect(() => {
+    const element = frameRef.current;
+    if (!element) return;
+    const update = () =>
+      setFrameSize({ width: element.clientWidth, height: element.clientHeight });
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+
+  // 路径/屏幕变化（或物理裁剪后 refreshKey 变）时读一次保存的偏移。
+  React.useEffect(() => {
+    if (!path || !monitorName) return;
+    let cancelled = false;
+    api
+      .wallpaperOffsetGet(monitorName, path)
+      .then((saved) => {
+        if (cancelled || dragRef.current) return;
+        const next = { x: clampOffset(saved.x), y: clampOffset(saved.y) };
+        offsetRef.current = next;
+        setOffset(next);
+      })
+      .catch((cause: unknown) => {
+        void api.logDebug(`读取取景偏移失败（${path}）：${String(cause)}`);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [monitorName, path, refreshKey]);
+
+  // 卸载时清掉尚未发出的定时器。
+  React.useEffect(
+    () => () => {
+      if (sendRef.current.timer !== null) {
+        window.clearTimeout(sendRef.current.timer);
+        sendRef.current.timer = null;
+      }
+    },
+    [],
+  );
+
+  // 把偏移发给后端：同一时刻只留一个请求在途，拖动/滚轮期间只保留最新值。
+  // 这样桌面重画再慢也不会排队积压；最后一次位置一定发得出去。
+  const scheduleSend = React.useCallback(
+    (next: ImageOffset) => {
+      if (!path || !monitorName) return;
+      const state = sendRef.current;
+      state.pending = next;
+      if (state.inFlight || state.timer !== null) return;
+      state.timer = window.setTimeout(() => {
+        state.timer = null;
+        const pending = state.pending;
+        if (!pending) return;
+        state.pending = null;
+        state.inFlight = true;
+        api
+          .wallpaperOffsetSet(
+            monitorName,
+            path,
+            pending.x,
+            pending.y,
+            Boolean(applyOnChange && interactive),
+          )
+          .catch((cause: unknown) => {
+            void api.logError(`保存取景偏移失败（${path}）：${String(cause)}`);
+            notify?.(`保存取景偏移失败：${String(cause)}`, "error");
+          })
+          .finally(() => {
+            state.inFlight = false;
+            if (state.pending) scheduleSend(state.pending);
+          });
+      }, 45);
+    },
+    [monitorName, path, applyOnChange, interactive, notify],
+  );
+
+  const applyOffset = React.useCallback(
+    (next: ImageOffset) => {
+      const clamped = { x: clampOffset(next.x), y: clampOffset(next.y) };
+      offsetRef.current = clamped;
+      setOffset(clamped);
+      scheduleSend(clamped);
+    },
+    [scheduleSend],
+  );
+
+  const loadedImageSize =
+    imageSize && shot.url && imageSize.url === shot.url ? imageSize : null;
+  const geometry = loadedImageSize
+    ? computeRangeGeometry(
+        frameSize.width,
+        frameSize.height,
+        loadedImageSize.width,
+        loadedImageSize.height,
+        screenWidth ?? 0,
+        screenHeight ?? 0,
+        fitMode ?? "fill",
+        offset,
+      )
+    : null;
+  const canInteract = Boolean(
+    geometry?.movable && interactive !== false && path && monitorName,
+  );
+
+  // 滚轮：必须用非被动监听才能 preventDefault（否则页面会跟着滚）。
+  // 方向（用户规定）：普通滚轮上 → 图像左移/框右移，下反之；
+  // Ctrl + 滚轮上 → 图像上移/框下移，下反之。
+  React.useEffect(() => {
+    const element = frameRef.current;
+    if (!element || !canInteract) return;
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      const direction = event.deltaY < 0 ? 1 : -1;
+      const current = offsetRef.current;
+      const step = 0.05;
+      if (event.ctrlKey || event.metaKey) {
+        applyOffset({ x: current.x, y: current.y + direction * step });
+      } else {
+        applyOffset({ x: current.x + direction * step, y: current.y });
+      }
+    };
+    element.addEventListener("wheel", onWheel, { passive: false });
+    return () => element.removeEventListener("wheel", onWheel);
+  }, [canInteract, applyOffset]);
+
+  const onRangePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!canInteract || !geometry || !loadedImageSize) return;
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      startOffset: offsetRef.current,
+      freeX: geometry.freeX,
+      freeY: geometry.freeY,
+      contentWidth: geometry.content.width,
+      contentHeight: geometry.content.height,
+    };
+    setDragging(true);
+    event.currentTarget.setPointerCapture(event.pointerId);
+  };
+  const onRangePointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const dx = event.clientX - drag.startX;
+    const dy = event.clientY - drag.startY;
+    const nextX =
+      drag.freeX > 1e-6
+        ? drag.startOffset.x + dx / (drag.contentWidth * drag.freeX)
+        : drag.startOffset.x;
+    const nextY =
+      drag.freeY > 1e-6
+        ? drag.startOffset.y + dy / (drag.contentHeight * drag.freeY)
+        : drag.startOffset.y;
+    applyOffset({ x: nextX, y: nextY });
+  };
+  const finishRangeDrag = (event: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    dragRef.current = null;
+    setDragging(false);
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  };
 
   // 图片本身可点：「当前显示」那格是"打开看"，「下一张」那格是"切过去"。
   const openable = Boolean(path && onOpen);
@@ -123,6 +430,7 @@ export function WallpaperShot({
       "div",
       {
         className: openable ? "wwp-shot-frame wwp-shot-openable" : "wwp-shot-frame",
+        ref: frameRef,
         onClick: openable ? () => void onOpen?.() : undefined,
       },
       shot.url
@@ -131,12 +439,47 @@ export function WallpaperShot({
             src: shot.url,
             alt: `${label}的壁纸预览`,
             draggable: false,
+            onLoad: (event: React.SyntheticEvent<HTMLImageElement>) => {
+              const image = event.currentTarget;
+              if (shot.url && image.naturalWidth > 0 && image.naturalHeight > 0) {
+                setImageSize({
+                  url: shot.url,
+                  width: image.naturalWidth,
+                  height: image.naturalHeight,
+                });
+              }
+            },
           })
         : React.createElement(
             "span",
             { className: shot.error ? "wwp-shot-empty wwp-bad" : "wwp-shot-empty" },
             emptyText,
           ),
+      // 「实际屏幕显示范围」框（1.17.0）：两屏的当前/下一张都画。
+      // 只有 Fill 且图片与屏幕比例不同、有移动余量时才能拖/滚轮。
+      geometry
+        ? React.createElement("div", {
+            className: `wwp-shot-range${
+              canInteract
+                ? dragging
+                  ? " wwp-shot-range-movable wwp-shot-range-dragging"
+                  : " wwp-shot-range-movable"
+                : ""
+            }`,
+            "data-monitor": monitorName ?? "",
+            style: {
+              left: `${geometry.range.left}px`,
+              top: `${geometry.range.top}px`,
+              width: `${geometry.range.width}px`,
+              height: `${geometry.range.height}px`,
+            },
+            onClick: (event: React.MouseEvent) => event.stopPropagation(),
+            onPointerDown: onRangePointerDown,
+            onPointerMove: onRangePointerMove,
+            onPointerUp: finishRangeDrag,
+            onPointerCancel: finishRangeDrag,
+          })
+        : null,
     ),
     React.createElement(
       "span",
@@ -197,9 +540,20 @@ const CACHE_LIMIT = 12;
  * 请求回来后写进缓存；若那时组件已经切到别的路径（或卸载了），就只更新缓存、
  * 不再触发重渲染——同一个路径以后再遇到时直接用缓存里的结果。
  */
-function useThumbnail(path: string | null): { url: string | null; error: string | null } {
+function useThumbnail(
+  path: string | null,
+  refreshKey?: number,
+): { url: string | null; error: string | null } {
   const cache = React.useRef(new Map<string, Shot>());
   const [, bump] = React.useState(0);
+
+  // 物理裁剪之后同一路径的内容变了、缓存键（前端按路径）失效：
+  // refreshKey 变化时清空整张表重新取（缩略图后端的键含 mtime/大小，会生成新图）。
+  React.useEffect(() => {
+    if (refreshKey === undefined) return;
+    cache.current.clear();
+    bump((value) => value + 1);
+  }, [refreshKey]);
 
   React.useEffect(() => {
     if (!path || cache.current.has(path)) {
@@ -238,7 +592,7 @@ function useThumbnail(path: string | null): { url: string | null; error: string 
         cache.current.delete(path);
       }
     };
-  }, [path]);
+  }, [path, refreshKey]);
 
   if (!path) return { url: null, error: null };
   const hit = cache.current.get(path);
