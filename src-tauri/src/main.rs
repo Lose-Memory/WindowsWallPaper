@@ -41,7 +41,7 @@ static LOGGER: OnceLock<FileLogAdapter> = OnceLock::new();
 ///
 /// ## 为什么要有它（而不只是靠事件推送）
 ///
-/// 扫描进度原先只通过事件（`EVENT_SCAN_PROGRESS`）推给界面，而前端只在
+/// 扫描进度原先只通过进度事件推给界面，而前端只在
 /// **图库页**订阅了那个事件。于是用户切到别的页，进度条就消失了——
 /// 而扫描其实还在跑。用户会以为扫描停了，或者以为自己弄坏了什么。
 ///
@@ -366,14 +366,10 @@ fn main() {
             commands::pick_image,
             commands::library_folder_tree,
             commands::library_scan_status,
-            commands::log_path,
             commands::settings_info,
-            commands::library_list,
             commands::library_scan,
             commands::library_scan_all,
             commands::library_cancel_scan,
-            commands::library_stats,
-            commands::library_entries,
             commands::window_metrics,
             commands::wallpaper_thumbnail,
             commands::wallpaper_offset_get,

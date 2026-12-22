@@ -2086,7 +2086,6 @@ mod tests {
     #[test]
     fn edit_debounce_fires_only_after_three_stable_rounds() {
         // 编辑检测的时序只能靠纯函数测（整条线程推不动时钟，见 7.27）。
-        let first = FileMeta { modified: None, len: 100 };
         let edited = FileMeta { modified: None, len: 200 };
 
         // 第一轮看到变化：记为待确认，绝不当场动手。
@@ -2128,7 +2127,7 @@ mod tests {
         let baseline = FileMeta { modified: None, len: 100 };
         let edited = FileMeta { modified: None, len: 200 };
 
-        let (pending, stable, act) = debounce_step(None, edited, 0);
+        let (pending, stable, _) = debounce_step(None, edited, 0);
         assert_eq!(stable, 1);
         // 回到基线：外层看到的 == baseline 会直接清掉待确认——这条钉的是
         // 纯函数不把"与基线相同"误当成第三个稳定轮。

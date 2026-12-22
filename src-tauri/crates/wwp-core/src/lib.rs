@@ -3,8 +3,6 @@
 //! 这里放所有不依赖窗口的逻辑：便携路径解析、配置读写、图库索引、壁纸呈现。
 //! 外壳（Tauri）只通过命令白名单调用本 crate，因此本 crate 永远不能依赖 `tauri`。
 
-#[cfg(windows)]
-pub mod audio;
 /// 最小 base64 编码（只为把缩略图塞进 `data:` URL，不引入新依赖）。
 pub mod base64;
 #[cfg(windows)]
@@ -13,14 +11,10 @@ pub mod clipboard;
 /// **绝不动回收站，也不动设置与图库索引**（见模块文档）。
 pub mod cleanup;
 #[cfg(windows)]
-pub mod com;
-#[cfg(windows)]
 pub mod folder_picker;
 pub mod config;
 #[cfg(windows)]
 pub mod desktop;
-#[cfg(windows)]
-pub mod desktop_layer;
 #[cfg(windows)]
 pub mod engine;
 #[cfg(windows)]
@@ -50,9 +44,6 @@ pub mod single_instance;
 pub mod thumb;
 /// 软件自己的回收站：删除壁纸时先把文件移到这里，清空时才交给系统回收站。
 pub mod trash;
-#[cfg(windows)]
-pub mod video;
-pub mod video_size;
 pub mod playback;
 pub mod wallpaper;
 

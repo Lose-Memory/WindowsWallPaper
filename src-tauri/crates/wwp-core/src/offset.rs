@@ -67,10 +67,6 @@ impl ImageOffset {
             y: clamp_one(self.y),
         }
     }
-
-    pub fn is_center(&self) -> bool {
-        (self.x - 0.5).abs() < 1e-9 && (self.y - 0.5).abs() < 1e-9
-    }
 }
 
 /// 源图在 Fill 模式下被屏幕看到的区域（以源图像素为单位）。

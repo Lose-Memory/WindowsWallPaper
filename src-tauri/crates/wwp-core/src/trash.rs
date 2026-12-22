@@ -327,14 +327,6 @@ impl Trash {
         Ok(())
     }
 
-    /// 全部删除：每一样东西都送进系统回收站。
-    ///
-    /// 逐条调用而不是一次传一整批：`SHFileOperationW` 整批失败时说不清是哪一条
-    /// 出的问题，而用户需要知道"有几项没能交出去"。
-    pub fn discard_all(&self) -> Result<DiscardReport, String> {
-        self.discard_all_with(&mut |_done, _total| {})
-    }
-
     /// 全部删除，并且**每处理完一项回调一次** `on_progress(已完成, 总数)`。
     ///
     /// ## 为什么进度要由这里回调出去
@@ -632,12 +624,9 @@ fn send_to_system_recycle_bin(path: &Path) -> Result<(), String> {
 
 /// 线程的 COM 单元（**STA**），只在需要时配对释放。
 ///
-/// ## 为什么单独写一个，而不复用 `com::ComApartment`
-///
-/// `com::ComApartment` 初始化的是 **MTA**（媒体解码那类接口要的），
-/// 而 `SHFileOperationW` 属于 shell，文档要求它在 **STA** 线程上调用。
-/// 两者不能互相替代，也不能对同一个线程先后换模式（第二次调用会返回
-/// `RPC_E_CHANGED_MODE`）。
+/// `SHFileOperationW` 属于 shell，文档要求它在 **STA** 线程上调用；
+/// 这与 `shell.rs` 里的 `ComGuard` 无关，不能互相替代，
+/// 也不能对同一个线程先后换模式（第二次调用会返回 `RPC_E_CHANGED_MODE`）。
 ///
 /// 单元是按线程的，`CoInitializeEx` 是幂等调用：
 ///   - `S_OK(0)`：这次是**我们**初始化的，退出时必须配对 `CoUninitialize`；

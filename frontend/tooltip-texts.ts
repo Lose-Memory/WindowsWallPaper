@@ -366,5 +366,5 @@ export const INDEX_FIELDS: Array<[string, string]> = [
     ["or", "EXIF 原始方向值，1 表示未旋转"],
     ["fmt", "嗅探所得的真实格式（非扩展名）"],
     ["ok", "1 = 可解码；0 = 格式可识别但无解码器，仅统计、不播放"],
-    ["kind", "image 或 video（旧索引无此字段时按 image 处理）"],
+    ["kind", "image（旧索引里可能还有已停用的 video；更旧的索引没有此字段时按 image 处理）"],
 ];

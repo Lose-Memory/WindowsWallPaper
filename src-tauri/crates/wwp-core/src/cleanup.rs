@@ -66,13 +66,6 @@ pub struct CleanupItem {
     pub blocked_reason: Option<String>,
 }
 
-impl CleanupItem {
-    /// 界面上显示的大小，例如 `102.8 MB`。
-    pub fn size_text(&self) -> String {
-        human_bytes(self.bytes)
-    }
-}
-
 /// 一项的删除结果。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

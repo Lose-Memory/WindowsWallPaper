@@ -13,7 +13,7 @@
 //! 语义：`D:/pics/excluded` 命中它自己与它的**所有子目录**（整棵子树跳过）。
 //! 这是扫描时最省时间的一类——在目录层面就剪枝，根本不会走进去。
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::config::ExcludeSettings;
 
@@ -98,16 +98,6 @@ pub fn normalize(text: &str) -> String {
     without_prefix.to_ascii_lowercase()
 }
 
-/// 给界面用的"这条路径为什么被排除"的即时测试。
-pub fn explain(settings: &ExcludeSettings, path: &Path) -> Option<ExcludedBy> {
-    ExcludeMatcher::new(settings).matches_file(path)
-}
-
-/// 把规则文本转成 PathBuf（供 dirs 规则使用）。
-pub fn as_path(text: &str) -> PathBuf {
-    PathBuf::from(text)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,11 +146,13 @@ mod tests {
     }
 
     #[test]
-    fn explain_reports_the_matching_directory_rule() {
-        let config = settings(&[r"D:\Pics\screenshots"]);
-        let hit = explain(&config, Path::new(r"D:\Pics\screenshots\2024\a.jpg")).unwrap();
+    fn matching_file_reports_the_matching_directory_rule() {
+        let matcher = ExcludeMatcher::new(&settings(&[r"D:\Pics\screenshots"]));
+        let hit = matcher
+            .matches_file(Path::new(r"D:\Pics\screenshots\2024\a.jpg"))
+            .unwrap();
         assert_eq!(hit.describe(), "目录规则：d:/pics/screenshots");
-        assert!(explain(&config, Path::new(r"D:\Pics\a.jpg")).is_none());
+        assert!(matcher.matches_file(Path::new(r"D:\Pics\a.jpg")).is_none());
     }
 
     #[test]

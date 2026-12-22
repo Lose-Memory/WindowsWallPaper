@@ -406,7 +406,7 @@ const fake: Record<string, unknown> = {
   startup_info: {
     // 假后端里唯一一处版本号：跟着 package.json 走，否则截图左下角
     // 会写着一个早就过去的版本，看图的人会以为自检跑的是旧构建。
-    version: "1.18.0",
+    version: "2.0.0",
     build: "2026-10-16",
     root: settingsInfo.dataRoot,
     rootSource: "program-dir",
@@ -461,7 +461,6 @@ const fake: Record<string, unknown> = {
   trash_open_item: null,
   // 设置页「清理程序目录」那张卡片：展开时立刻去盘清单（用户要求默认展开）。
   cleanup_items: cleanupItems,
-  log_path: settingsInfo.dataRoot + "\\logs\\app.log",
 };
 
 declare global {

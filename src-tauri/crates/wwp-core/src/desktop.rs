@@ -38,13 +38,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-/// Shell 的未文档化消息：让 Progman 创建壁纸层窗口。
-///
-/// 社区普遍写作 `0x052C`。参考项目（KokoroPaper）用 `wParam=0, lParam=0`，
-/// Lively 用 `wParam=0xD, lParam=0x1`；两者都能工作。本程序只在"找不到壁纸层"
-/// 时才发这条消息。
-pub const WM_SPAWN_WORKERW: u32 = 0x052C;
-
 /// 把字符串转成以 0 结尾的 UTF-16，供 Win32 宽字符 API 使用。
 ///
 /// 自己转而不依赖宏：这样字符串可以来自运行时（类名要枚举比对），
@@ -570,17 +563,4 @@ fn enumerate_top_level_by_process(process_name: &str) -> Vec<ChildWindow> {
         );
     }
     state.found
-}
-
-/// 把一条窗口记录转成"父窗口是谁"，用于打印窗口树。
-pub fn parent_of(hwnd: isize) -> Option<isize> {
-    use windows::Win32::UI::WindowsAndMessaging::GetParent;
-    unsafe {
-        let parent = GetParent(HWND(hwnd as *mut _)).ok()?;
-        if parent.0 as isize == 0 {
-            None
-        } else {
-            Some(parent.0 as isize)
-        }
-    }
 }

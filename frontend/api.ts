@@ -123,10 +123,9 @@ export interface GeneralView {
   sidebarWidth: number;
   /** 单击托盘图标做什么：`open-window` 或 `next-wallpaper`（后者双击打开主界面）。 */
   trayClickAction: string;
-  // 后端的 [general] 里还有 interval_seconds / fit_mode / volume_percent /
-  // muted：前两个只在"这块屏没有选播放列表"时兜底（那时它没有候选，值用不到），
-  // 后两个只有视频壁纸才用。界面都不需要它们，因此不声明。
-  // 播放顺序固定为随机，`order` 这个字段已经从配置里删掉了。
+  // 后端的 [general] 里还有 interval_seconds / fit_mode：
+  // 它们只在"这块屏没有选播放列表"时兜底（那时它没有候选，值用不到），
+  // 界面不需要它们，因此不声明。播放顺序固定为随机。
 }
 
 /**
@@ -282,36 +281,6 @@ export interface ScanAllDone {
   reusedInherited: number;
   probed: number;
   totalMillis: number;
-}
-
-export interface LibraryStats {
-  scanned: boolean;
-  stats: IndexStats | null;
-  entries: number;
-  playable: number;
-  unsupportedFormats: [string, number][];
-  unreadableSamples: { path: string; reason: string }[];
-  scannedAt: number;
-  scanMillis: number;
-  reusedEntries: number;
-  /**
-   * 沿用其他图库的记录数。**这一项永远是 0**：它是某一次扫描的经过，没有落盘，
-   * 因此从已建立的索引里读不出来。扫描结果卡片用的是 `ScanDone.reusedInherited`。
-   */
-  reusedInherited: number;
-  probedEntries: number;
-  indexPath: string;
-}
-
-export interface LibraryEntry {
-  p: string;
-  w: number;
-  h: number;
-  mt: number;
-  sz: number;
-  or: number;
-  fmt: string;
-  ok: number;
 }
 
 /**
@@ -549,7 +518,6 @@ export const FIT_OPTIONS: Array<{ value: string; label: string }> = [
 // 四个填充方式的中文含义（「填充」标签的悬浮提示）已经搬到 `tooltip-texts.ts`
 // 的 `TIPS.fit`：它是一段悬浮提示，而用户要求所有悬浮提示集中在一处，方便自己改。
 
-export const EVENT_SCAN_PROGRESS = "wwp://scan-progress";
 export const EVENT_SCAN_DONE = "wwp://scan-done";
 /** 「全部重新扫描」整批结束。单库扫描发的是 `EVENT_SCAN_DONE`。 */
 export const EVENT_SCAN_ALL_DONE = "wwp://scan-all-done";
@@ -564,8 +532,7 @@ export const EVENT_MAIN_WINDOW_SHOWN = "wwp://main-window-shown";
 /**
  * 「全部删除」的进度（回收站页的进度条）。
  *
- * 与 `EVENT_SCAN_PROGRESS` 分开：那一个是"正在扫描图库"，这一个说的是
- * "正在把项交给系统回收站"，两者的文案、能否取消都不一样。
+ * 它与扫描进度是两件不同的事：这个说的是"正在把项交给系统回收站"。
  */
 export const EVENT_TRASH_EMPTY_PROGRESS = "wwp://trash-empty-progress";
 /**
@@ -593,11 +560,7 @@ export const api = {
    * 只是不再冒充错误。
    */
   logDebug: (message: string) => invoke<void>("log_debug", { message }),
-  logPath: () => invoke<string>("log_path"),
   settingsInfo: () => invoke<SettingsInfo>("settings_info"),
-  libraryStats: (path: string) => invoke<LibraryStats>("library_stats", { path }),
-  libraryEntries: (path: string, offset = 0, limit = 200) =>
-    invoke<LibraryEntry[]>("library_entries", { path, offset, limit }),
   libraryScan: (path: string, rescan = false) =>
     invoke<void>("library_scan", { path, rescan }),
   /**
@@ -958,10 +921,6 @@ export interface DiagnosticsExport {  directory: string;
     dataRoot: string;
     rootSource: string;
   };
-}
-
-export function onScanProgress(handler: (payload: ScanProgress) => void): Promise<UnlistenFn> {
-  return listen<ScanProgress>(EVENT_SCAN_PROGRESS, (event) => handler(event.payload));
 }
 
 export function onScanDone(handler: (payload: ScanDone) => void): Promise<UnlistenFn> {

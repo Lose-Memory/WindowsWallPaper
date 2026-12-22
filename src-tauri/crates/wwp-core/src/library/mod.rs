@@ -24,9 +24,7 @@ pub use index::{
     UnreadableSample,
 };
 pub use probe::{Probe, SUPPORTED_EXTENSIONS, UNSUPPORTED_EXTENSIONS};
-pub use scan::{
-    scan_library, test_exclusion, ScanOptions, ScanOutcome, ScanProgress,
-};
+pub use scan::{scan_library, ScanOptions, ScanOutcome, ScanProgress};
 
 use std::path::Path;
 

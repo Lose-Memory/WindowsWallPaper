@@ -51,23 +51,17 @@ pub struct LibraryEntry {
 }
 
 /// 条目的媒体类型。
+///
+/// `Video` 只用于读得进旧索引（视频壁纸移除前扫描出的条目）；
+/// 新扫描只会产出 `Image`，候选规划也会跳过 `Video`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum MediaKind {
     /// 静态图片：由 `IDesktopWallpaper` 设为壁纸。
     #[default]
     Image,
-    /// 视频：由桌面层的合成窗口播放。
+    /// 视频（旧索引兼容）。
     Video,
-}
-
-impl MediaKind {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            MediaKind::Image => "image",
-            MediaKind::Video => "video",
-        }
-    }
 }
 
 fn default_orientation() -> u16 {
@@ -77,10 +71,6 @@ fn default_orientation() -> u16 {
 impl LibraryEntry {
     pub fn is_playable(&self) -> bool {
         self.ok == 1
-    }
-
-    pub fn is_video(&self) -> bool {
-        self.kind == MediaKind::Video
     }
 
     pub fn is_image(&self) -> bool {
@@ -111,18 +101,7 @@ pub struct IndexStats {
     /// 扩展名不是图片、直接跳过的文件数。
     pub files_ignored: u64,
     /// 进入候选、并成功读到尺寸的条目数。
-    ///
-    /// **包含视频**：视频也是"可播放"的条目，只是播放路径不同。
-    /// 单独的视频数量见 [`IndexStats::videos`]。
     pub playable: u64,
-    /// 其中有多少是视频。
-    ///
-    /// 单独计数是必要的：图片与视频的播放路径完全不同（图片交给
-    /// `IDesktopWallpaper`，视频交给桌面层的合成窗口），因此统计里必须能分开
-    /// 回答"这里面有多少个视频"。它同时是 [`IndexStats::playable`] 的**子集**，
-    /// 统计守恒断言要按这个关系写。
-    #[serde(default)]
-    pub videos: u64,
     /// 内容认得出但没有解码器的条目数（HEIC 等）。
     pub unsupported: u64,
     /// 打开或解析失败的文件数（损坏文件）。
@@ -430,21 +409,6 @@ pub fn save(paths: &IndexPaths, meta: &IndexFile, entries: &[LibraryEntry]) -> R
         .map_err(|e| Error::io(format!("替换索引头失败 {}", paths.meta.display()), e))?;
 
     Ok(())
-}
-
-/// 索引损坏时的处理：留档备份，然后当作空索引。
-pub fn quarantine(paths: &IndexPaths) -> Result<PathBuf> {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let backup = paths.rows.with_extension(format!("jsonl.bad-{stamp}"));
-    if paths.rows.exists() {
-        fs::rename(&paths.rows, &backup)
-            .map_err(|e| Error::io(format!("备份损坏索引失败 {}", paths.rows.display()), e))?;
-        log::warn!("索引已备份到 {}，将重新建立", backup.display());
-    }
-    Ok(backup)
 }
 
 #[cfg(test)]

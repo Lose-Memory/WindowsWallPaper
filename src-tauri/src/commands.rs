@@ -21,8 +21,6 @@ use wwp_core::{Settings, StartupInfo};
 
 use crate::AppState;
 
-/// 扫描进度事件名。前端 `listen` 这个字符串。
-pub const EVENT_SCAN_PROGRESS: &str = "wwp://scan-progress";
 /// 扫描结束事件名（含被取消的情况）。**单个图库**的扫描用它。
 pub const EVENT_SCAN_DONE: &str = "wwp://scan-done";
 /// "一键重扫全部图库"结束事件名。
@@ -44,10 +42,8 @@ pub const EVENT_SCAN_ALL_DONE: &str = "wwp://scan-all-done";
 pub const EVENT_MAIN_WINDOW_SHOWN: &str = "wwp://main-window-shown";
 /// 「全部删除」的进度事件。
 ///
-/// 单独一个事件而不是复用 `EVENT_SCAN_PROGRESS`：两者说的是**完全不同**的
-/// 两件事（一个是扫描文件、一个是把文件交给系统回收站），进度条的位置、
-/// 能否取消、结束后跳到哪里都不一样。共用会让"正在扫描"的界面在删除时
-/// 显示扫描的文案。
+/// 它与扫描进度是两件不同的事：这个说的是把文件交给系统回收站，
+/// 进度条的位置、能否取消、结束后跳到哪里都不一样。
 pub const EVENT_TRASH_EMPTY_PROGRESS: &str = "wwp://trash-empty-progress";
 /// 按了一次「切换播放列表」快捷键。
 ///
@@ -165,11 +161,6 @@ pub fn reveal_file(path: String) -> Result<(), String> {
             Err(error)
         }
     }
-}
-
-#[tauri::command]
-pub fn log_path(state: State<'_, AppState>) -> String {
-    state.paths.app_log().display().to_string()
 }
 
 /// 用系统默认关联的程序打开一个文件（播放页点"当前壁纸"缩略图）。
@@ -609,21 +600,6 @@ fn fit_str(fit: wwp_core::config::FitMode) -> String {
     .to_string()
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LibraryList {
-    pub libraries: Vec<LibraryView>,
-}
-
-/// 列出配置里的图库（`settings_info` 已含此信息，这里保留一个语义更窄的入口）。
-#[tauri::command]
-pub fn library_list(state: State<'_, AppState>) -> LibraryList {
-    let info = settings_info(state);
-    LibraryList {
-        libraries: info.libraries,
-    }
-}
-
 #[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanProgressPayload {
@@ -860,8 +836,6 @@ fn run_one_library_scan(
         );
     }
     let status_for_progress = Arc::clone(scan_status);
-    let progress_app = app.clone();
-    let progress_library = library_label.clone();
     // 实际沿用了多少条（进度里报的最后一个值就是最终值）。
     let mut reused_inherited = 0u64;
 
@@ -873,24 +847,7 @@ fn run_one_library_scan(
             &options,
             &inherited,
             |progress: &ScanProgress| {
-                let payload = ScanProgressPayload {
-                    library: progress_library.clone(),
-                    files_seen: progress.files_seen,
-                    candidates: progress.candidates,
-                    playable: progress.playable,
-                    unsupported: progress.unsupported,
-                    unreadable: progress.unreadable,
-                    reused: progress.reused,
-                    reused_inherited: progress.reused_inherited,
-                    processed: progress.processed,
-                    current: progress.current.clone(),
-                };
-                if let Err(error) = progress_app.emit(EVENT_SCAN_PROGRESS, payload) {
-                    // 界面可能已经关掉；扫描本身继续跑完，索引照样写盘。
-                    log::debug!("推送扫描进度失败：{error}");
-                }
-                // 把最新进度存进共享状态：这样**切到别的页也能查到**，
-                // 而不只是图库页那个订阅了事件的进度条能显示。
+                // 把最新进度存进共享状态：界面轮询它显示进度。
                 if let Ok(mut status) = status_for_progress.lock() {
                     status.latest = Some(progress.clone());
                 }
@@ -1370,95 +1327,6 @@ pub fn library_cancel_scan(
     });
 
     true
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LibraryStats {
-    /// 索引是否已建立。
-    pub scanned: bool,
-    pub stats: Option<IndexStats>,
-    pub entries: u64,
-    pub playable: u64,
-    pub unsupported_formats: Vec<(String, u64)>,
-    pub unreadable_samples: Vec<UnreadableSample>,
-    pub scanned_at: i64,
-    pub scan_millis: u64,
-    pub reused_entries: u64,
-    /// 沿用其他图库的记录数。**这一页永远是 0**：它是某一次扫描的经过，
-    /// 没有落盘（见 `library_stats` 里的说明），要看它请用扫描结果卡片。
-    pub reused_inherited: u64,
-    pub probed_entries: u64,
-    /// 已建立索引里的可播放条目数（与 stats.playable 应当一致）。
-    pub index_path: String,
-}
-
-/// 读取某个图库已建立的索引概况，不重新扫描。
-#[tauri::command]
-pub fn library_stats(state: State<'_, AppState>, path: String) -> Result<LibraryStats, String> {
-    let root = PathBuf::from(&path);
-    let paths = IndexPaths::new(&state.index_dir(), &library::library_id(&root));
-
-    if !paths.rows.is_file() {
-        return Ok(LibraryStats {
-            scanned: false,
-            stats: None,
-            entries: 0,
-            playable: 0,
-            unsupported_formats: Vec::new(),
-            unreadable_samples: Vec::new(),
-            scanned_at: 0,
-            scan_millis: 0,
-            reused_entries: 0,
-            reused_inherited: 0,
-            probed_entries: 0,
-            index_path: paths.rows.display().to_string(),
-        });
-    }
-
-    let (meta, entries) = library::load_index(&paths).map_err(|e| e.to_string())?;
-    let mut formats: Vec<(String, u64)> = meta
-        .stats
-        .unsupported_formats
-        .iter()
-        .map(|(k, v)| (k.clone(), *v))
-        .collect();
-    formats.sort_by(|a, b| b.1.cmp(&a.1));
-
-    Ok(LibraryStats {
-        scanned: true,
-        playable: entries.iter().filter(|e| e.is_playable()).count() as u64,
-        entries: entries.len() as u64,
-        unsupported_formats: formats,
-        unreadable_samples: meta.stats.unreadable_samples.clone(),
-        scanned_at: meta.scanned_at,
-        scan_millis: meta.scan_millis,
-        reused_entries: meta.reused_entries,
-        // 这一页读的是**已经写在盘上的索引**，而"其中有多少条是沿用别的图库的"
-        // 没有落盘（它是那一次扫描的经过，不是索引的内容）。
-        // 因此这里如实报 0，界面不显示这一项；要看这个数请用扫描结果卡片。
-        reused_inherited: 0,
-        probed_entries: meta.probed_entries,
-        stats: Some(meta.stats),
-        index_path: paths.rows.display().to_string(),
-    })
-}
-
-/// 读取索引里的条目（分页，避免把五万条一次性推给界面）。
-#[tauri::command]
-pub fn library_entries(
-    state: State<'_, AppState>,
-    path: String,
-    offset: Option<u64>,
-    limit: Option<u64>,
-) -> Result<Vec<LibraryEntry>, String> {
-    let root = PathBuf::from(&path);
-    let paths = IndexPaths::new(&state.index_dir(), &library::library_id(&root));
-    let (_, entries) = library::load_index(&paths).map_err(|e| e.to_string())?;
-
-    let offset = offset.unwrap_or(0) as usize;
-    let limit = limit.unwrap_or(200).min(2000) as usize;
-    Ok(entries.into_iter().skip(offset).take(limit).collect())
 }
 
 // ---------------------------------------------------------------------------

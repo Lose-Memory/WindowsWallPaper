@@ -9,7 +9,6 @@
 //!    若按原始宽高建立索引，长宽比筛选会把这些照片判反。因此这里就地换算，
 //!    让索引里的 `w`/`h` 始终等于"用户看到的宽高"，`orientation` 另外保留原始值。
 
-use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
@@ -50,14 +49,10 @@ pub const UNSUPPORTED_EXTENSIONS: &[&str] = &[
 ];
 
 /// 扩展名是否值得尝试扫描（小写比较，不含点）。
-///
-/// **包含视频容器**：设计需求要求"图库里混有 MP4/AVI 时按其顺序播放"，
-/// 因此视频与图片一样要进候选、进索引。它们的尺寸由 [`crate::video_size`] 读。
 pub fn is_candidate_extension(ext: &str) -> bool {
     let lower = ext.to_ascii_lowercase();
     SUPPORTED_EXTENSIONS.contains(&lower.as_str())
         || UNSUPPORTED_EXTENSIONS.contains(&lower.as_str())
-        || crate::video_size::is_video_extension(&lower)
 }
 
 /// 扩展名是否属于"我们明确没有解码器"的那一类。
@@ -215,11 +210,6 @@ pub fn extension_of(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// 打开文件用于解码。此处只是把 `File` 的构造包一层，方便将来加长路径前缀。
-pub fn open_for_decode(path: &Path) -> std::io::Result<File> {
-    File::open(path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,28 +286,13 @@ mod tests {
         assert!(is_candidate_extension("webp"));
         assert!(is_candidate_extension("HEIC"));
         assert!(!is_candidate_extension("txt"));
-        // 视频容器**必须**进候选：设计需求要求"图库里混有 MP4/AVI 时按其顺序播放"。
-        // 这条断言原先写的是 `!is_candidate_extension("mp4")`——那是接入视频之前的
-        // 旧契约，接入时改成现在这样。
-        assert!(
-            is_candidate_extension("mp4"),
-            "视频容器必须进候选，否则视频壁纸无法接入图库"
-        );
-        assert!(is_candidate_extension("AVI"), "大小写不敏感");
-        assert!(is_candidate_extension("mkv"));
+        assert!(!is_candidate_extension("mp4"), "视频不再是候选");
         assert!(is_known_unsupported_extension("AVIF"));
         // 两张表不能有交集，否则同一个文件会有两种解释。
         for ext in SUPPORTED_EXTENSIONS {
             assert!(
                 !UNSUPPORTED_EXTENSIONS.contains(ext),
                 "{ext} 同时出现在两张表里"
-            );
-        }
-        // 视频扩展名也不该与"没有解码器"那张表冲突——它们是能播的。
-        for ext in crate::video_size::VIDEO_EXTENSIONS {
-            assert!(
-                !UNSUPPORTED_EXTENSIONS.contains(ext),
-                "{ext} 被同时归为视频与'没有解码器'，两者矛盾"
             );
         }
     }

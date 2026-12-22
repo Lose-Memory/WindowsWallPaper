@@ -9,7 +9,7 @@
     "",
     "  - 命令（invoke('library_scan') 之类）：由 generate_handler![] 注册，",
     "    前端直接就能调，**不需要**在这里授权；",
-    "  - 事件（listen('wwp://scan-progress')）：属于核心插件 core:event，",
+    "  - 事件（listen('wwp://scan-done') 等）：属于核心插件 core:event，",
     "    **必须**在这里显式授权，否则调用会被拒绝。",
     "",
     "这个区别造成过一个很难查的问题：图库页的进度条**只**依赖事件订阅，",

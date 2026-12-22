@@ -240,11 +240,6 @@ pub fn set_display_change_handler(handler: DisplayChangeHandler) {
     *HANDLER.lock().unwrap_or_else(|e| e.into_inner()) = Some(handler);
 }
 
-/// 清空显示器变化处理器（停止轮播时调用）。
-pub fn clear_display_change_handler() {
-    *HANDLER.lock().unwrap_or_else(|e| e.into_inner()) = None;
-}
-
 /// 设置系统设置变化处理器（主题、语言等）。
 pub fn set_setting_change_handler(handler: DisplayChangeHandler) {
     *SETTING_HANDLER.lock().unwrap_or_else(|e| e.into_inner()) = Some(handler);

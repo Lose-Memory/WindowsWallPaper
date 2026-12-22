@@ -117,53 +117,12 @@ pub fn order_left_to_right(bindings: &mut [ScreenBinding]) {
     bindings.sort_by(|a, b| a.x.cmp(&b.x).then(a.y.cmp(&b.y)));
 }
 
-/// 视频画面的呈现方式。
-///
-/// ## 为什么做成 trait 而不是让引擎直接用 `DesktopLayer`
-///
-/// `wwp-core` 里有一半以上的测试是**无头**的（不碰桌面、不碰窗口）。
-/// 一旦引擎直接依赖 `desktop_layer`（它要建窗口、要有显示器、要有 D3D 设备），
-/// 那些测试就没法跑了。用一个只有两个方法的 trait 把两者隔开，
-/// 测试里塞一个记录用的假实现即可——引擎的可测试性不该被这一个功能毁掉。
-///
-/// `DesktopLayer` 实现它是**运行时**的事（见 shell 侧的适配器）。
-pub trait VideoPresenter: Send + Sync {
-    /// 在某块屏上开始播放视频。
-    fn play(&self, monitor_name: &str, file: &std::path::Path) -> std::result::Result<(), String>;
-
-    /// 停止某块屏的视频播放（切回静态图片时必须调用）。
-    ///
-    /// 不停止的后果很具体：视频画面会一直盖在刚设好的静态壁纸上面，
-    /// 用户看到的是"换了图但屏幕没变"。
-    fn stop(&self, monitor_name: &str) -> std::result::Result<(), String>;
-}
-
-/// 什么都不做的视频呈现器。用于"没有桌面层"的场合（无头测试、纯静态模式）。
-///
-/// 它对视频文件返回**明确的错误**而不是假装成功——假装成功会把
-/// "视频播不了"记成"换纸成功"，而那种沉默的失败最难排查。
-pub struct NoVideoPresenter;
-
-impl VideoPresenter for NoVideoPresenter {
-    fn play(&self, monitor_name: &str, _file: &std::path::Path) -> std::result::Result<(), String> {
-        Err(format!(
-            "{monitor_name}：当前没有可用的视频呈现（未建立桌面层），无法播放视频"
-        ))
-    }
-
-    fn stop(&self, _monitor_name: &str) -> std::result::Result<(), String> {
-        Ok(())
-    }
-}
-
 /// 把播放结果真正设到桌面上的 sink。
 pub struct DesktopSink {
     /// 显示器名 → 设备路径。
     bindings: HashMap<String, ScreenBinding>,
     /// 准备出来的 BMP 放在哪里。
     output_dir: PathBuf,
-    /// 每块屏当前用的填充方式（换纸时要用）。
-    fits: Mutex<HashMap<String, FitMode>>,
     /// 每块屏下一次要写哪个文件槽位。
     ///
     /// ## 为什么要两个槽位轮换，而不是一个固定的文件名
@@ -178,29 +137,13 @@ pub struct DesktopSink {
     slots: Mutex<HashMap<String, usize>>,
     /// 是否已经确保位置模式是非跨屏的。
     position_prepared: Mutex<bool>,
-    /// 视频呈现器。见 [`VideoPresenter`]。
-    video: Box<dyn VideoPresenter>,
-    /// 每块屏当前正在播的视频（`None` 表示当前是静态图）。
-    ///
-    /// 记下来有两个用途：切回静态图时要停掉它；
-    /// 以及连续选中同一个视频时不必重启（重启会跳回第 0 帧）。
-    playing_video: Mutex<HashMap<String, PathBuf>>,
     /// 每屏每图的取景偏移（`None` = 全部居中；测试与 NSFW 预解码使用）。
     offsets: Option<Arc<OffsetStore>>,
 }
 
 impl DesktopSink {
-    /// 构造一个只能设静态壁纸的 sink（视频会报"没有可用的视频呈现"）。
+    /// 构造一个静态壁纸 sink。
     pub fn new(bindings: Vec<ScreenBinding>, output_dir: PathBuf) -> DesktopSink {
-        DesktopSink::with_video(bindings, output_dir, Box::new(NoVideoPresenter))
-    }
-
-    /// 构造一个带视频能力的 sink。
-    pub fn with_video(
-        bindings: Vec<ScreenBinding>,
-        output_dir: PathBuf,
-        video: Box<dyn VideoPresenter>,
-    ) -> DesktopSink {
         let map = bindings
             .into_iter()
             .map(|binding| (binding.monitor_name.clone(), binding))
@@ -208,11 +151,8 @@ impl DesktopSink {
         DesktopSink {
             bindings: map,
             output_dir,
-            fits: Mutex::new(HashMap::new()),
             slots: Mutex::new(HashMap::new()),
             position_prepared: Mutex::new(false),
-            video,
-            playing_video: Mutex::new(HashMap::new()),
             offsets: None,
         }
     }
@@ -235,14 +175,6 @@ impl DesktopSink {
             .as_ref()
             .map(|store| store.get(monitor_name, &source.to_string_lossy()))
             .unwrap_or_default()
-    }
-
-    /// 设置某块屏的填充方式。下一次换纸生效。
-    pub fn set_fit(&self, monitor_name: &str, fit: FitMode) {
-        self.fits
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(monitor_name.to_string(), fit);
     }
 
     /// 取这块屏下一个要写的文件路径，并把槽位翻到另一个。
@@ -444,8 +376,6 @@ impl DesktopSink {
         let Some(binding) = self.bindings.get(monitor_name) else {
             return Err(format!("找不到显示器 {monitor_name} 的设备路径"));
         };
-        // 从视频切回静态图时必须先停掉视频（当前没有视频，留着是为了语义完整）。
-        self.stop_video_if_playing(monitor_name)?;
         self.ensure_per_monitor_position()
             .map_err(|e| format!("准备位置模式失败：{e}"))?;
         DesktopWallpaper::set_wallpaper(
@@ -454,87 +384,6 @@ impl DesktopSink {
         )
         .map_err(|e| format!("设置 NSFW 壁纸失败：{e}"))?;
         Ok(started.elapsed().as_millis() as u64)
-    }
-
-    /// 把某块屏换成视频。
-    ///
-    /// 几件必须做的事：
-    /// - **同一个视频不重启**：重启会跳回第 0 帧，用户看到的是"画面突然闪一下重来"。
-    ///   随机播放时连续选中同一张是可能的（历史窗口有限）。
-    /// - **先确保位置模式**：视频结束后如果切回图片，位置模式要是对的。
-    ///   在这里做一次比在切换那一刻做更稳（那时视频正占着屏）。
-    /// - 返回耗时：与图片路径保持一致的语义，界面上的"换纸耗时"才有意义。
-    fn apply_video(
-        &self,
-        monitor_name: &str,
-        file: &Path,
-        started: std::time::Instant,
-    ) -> std::result::Result<u64, String> {
-        if !self.bindings.contains_key(monitor_name) {
-            return Err(format!("找不到显示器 {monitor_name} 的设备路径"));
-        }
-
-        // 已经在播同一个文件：不重启，直接算作完成。
-        {
-            let playing = self.playing_video.lock().unwrap_or_else(|e| e.into_inner());
-            if playing.get(monitor_name).map(|p| p.as_path()) == Some(file) {
-                log::debug!("{monitor_name} 已在播放同一个视频，不重启");
-                return Ok(started.elapsed().as_millis() as u64);
-            }
-        }
-
-        // 换视频前先停掉上一个。不停止会有两个播放线程同时往同一块屏推帧，
-        // 画面会变成两个视频交替闪烁。
-        self.video
-            .stop(monitor_name)
-            .map_err(|e| format!("停止上一个视频失败：{e}"))?;
-
-        self.video.play(monitor_name, file)?;
-        self.playing_video
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(monitor_name.to_string(), file.to_path_buf());
-
-        let millis = started.elapsed().as_millis() as u64;
-        log::info!(
-            "{} 开始播放视频 {}（{} ms）",
-            monitor_name,
-            file.display(),
-            millis
-        );
-        Ok(millis)
-    }
-
-    /// 如果这块屏正在播视频，停掉它。
-    fn stop_video_if_playing(&self, monitor_name: &str) -> std::result::Result<(), String> {
-        let was_playing = self
-            .playing_video
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(monitor_name)
-            .is_some();
-        if was_playing {
-            self.video
-                .stop(monitor_name)
-                .map_err(|e| format!("停止视频失败：{e}"))?;
-            log::debug!("{monitor_name} 已从视频切回静态图");
-        }
-        Ok(())
-    }
-
-    /// 停止所有屏的视频。停止轮播时调用。
-    pub fn stop_all_videos(&self) -> std::result::Result<(), String> {
-        let playing: Vec<String> = self
-            .playing_video
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .cloned()
-            .collect();
-        for monitor in playing {
-            self.stop_video_if_playing(&monitor)?;
-        }
-        Ok(())
     }
 
     /// 确保位置模式不是跨屏。
@@ -564,23 +413,13 @@ impl DesktopSink {
 }
 
 impl WallpaperSink for DesktopSink {
-    fn apply(&self, monitor_name: &str, file: &Path) -> std::result::Result<u64, String> {
+    fn apply(
+        &self,
+        monitor_name: &str,
+        file: &Path,
+        fit: FitMode,
+    ) -> std::result::Result<u64, String> {
         let started = std::time::Instant::now();
-
-        // **先分流**：视频与图片的上屏路径完全不同，而且这一步必须在
-        // 任何图片处理之前——视频文件交给 `image` crate 只会解码失败，
-        // 那会表现成"反复选中同一个文件、反复失败"。
-        if crate::video_size::is_video_extension(
-            &file
-                .extension()
-                .map(|e| e.to_string_lossy().to_ascii_lowercase())
-                .unwrap_or_default(),
-        ) {
-            return self.apply_video(monitor_name, file, started);
-        }
-
-        // 从视频切回图片时必须先停掉视频，否则视频画面会一直盖在新设的壁纸上。
-        self.stop_video_if_playing(monitor_name)?;
 
         let Some(binding) = self.bindings.get(monitor_name) else {
             return Err(format!("找不到显示器 {monitor_name} 的设备路径"));
@@ -588,14 +427,6 @@ impl WallpaperSink for DesktopSink {
 
         self.ensure_per_monitor_position()
             .map_err(|e| format!("准备位置模式失败：{e}"))?;
-
-        // 索引里的尺寸是"显示宽高"，但目标必须是这块屏的尺寸。
-        let fit = *self
-            .fits
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(monitor_name)
-            .unwrap_or(&FitMode::Fill);
 
         // EXIF 方向属于源文件属性，与播放哪一张无关，因此这里重新读一次头部：
         // 代价是一次 64 KB 读取，相对解码整图可以忽略。
@@ -643,10 +474,6 @@ impl WallpaperSink for DesktopSink {
         fit: FitMode,
     ) -> std::result::Result<u64, String> {
         let started = std::time::Instant::now();
-
-        // 单图也要先与视频互斥：从视频切回图片时必须停掉播放，
-        // 否则视频画面会一直盖在新设的壁纸上。
-        self.stop_video_if_playing(monitor_name)?;
 
         // 未变化时 prepare 只做两次 metadata 调用，随后仍要设一次壁纸：
         // 启动/开始轮播时这块屏可能还挂着别的图（例如刚从 NSFW 模式出来）。
@@ -745,22 +572,17 @@ fn write_source_record(record: &Path, source: &Path, offset: ImageOffset) {
 /// 一条索引记录是否进入候选。
 ///
 /// 抽成纯函数是为了能**无头测试**：`build_plans` 本身要读真实的索引文件，
-/// 端到端测它需要造目录、写索引、跑扫描，而这里的分支判断（尤其是
-/// "视频关闭时排除视频"）不值得付出那个代价。
+/// 端到端测它需要造目录、写索引、跑扫描，而这里的分支判断不值得付出那个代价。
 #[derive(Debug, PartialEq, Eq)]
 enum CandidateDecision {
     /// 进入候选。
     Keep,
-    /// 是视频，但当前没启用视频壁纸。单独一个分支是为了能**统计**它——
-    /// 日志里要告诉用户"另有 N 个视频未计入"，否则他会去找那些视频去哪了。
-    SkipVideo,
     /// 被该屏的筛选条件挡掉（宽高比、最小尺寸等）。
     FilteredOut,
 }
 
 fn candidate_decision(
     entry: &LibraryEntry,
-    video_enabled: bool,
     filter: &crate::config::FilterSettings,
 ) -> CandidateDecision {
     // 不可播放的（例如 HEIC 这类认得出但没解码器的）永远不进候选。
@@ -768,8 +590,9 @@ fn candidate_decision(
     if !entry.is_playable() {
         return CandidateDecision::FilteredOut;
     }
-    if entry.is_video() && !video_enabled {
-        return CandidateDecision::SkipVideo;
+    // 旧索引里可能还留着视频条目（kind = video）。视频壁纸已移除，不能进候选。
+    if !entry.is_image() {
+        return CandidateDecision::FilteredOut;
     }
     if !passes_filter(entry, filter) {
         return CandidateDecision::FilteredOut;
@@ -840,7 +663,6 @@ pub fn build_plans(
             }
 
             let mut candidates: Vec<LibraryEntry> = Vec::new();
-            let mut videos_skipped = 0usize;
             let filter = per_monitor
                 .map(|m| m.filter.clone())
                 .unwrap_or_default();
@@ -849,21 +671,11 @@ pub fn build_plans(
                 match crate::library::load_index_for(library) {
                     Ok(entries) => {
                         for entry in entries {
-                            if !entry.is_playable() {
-                                continue;
-                            }
-                            // 视频关闭时**在候选阶段就排除**，而不是等到换纸时再跳过。
-                            //
-                            // 两个理由：
-                            // 1. 候选数会如实反映"能播多少张"，界面上的数字与
-                            //    实际播放的集合一致；
-                            // 2. 随机选择不会选中一个注定播不了的文件，
-                            //    从而把"跳过"变成用户看不见的空档。
-                            match candidate_decision(&entry, settings.general.video_enabled, &filter)
-                            {
-                                CandidateDecision::Keep => candidates.push(entry),
-                                CandidateDecision::SkipVideo => videos_skipped += 1,
-                                CandidateDecision::FilteredOut => {}
+                            // 在候选阶段就排除不可播放与非图片条目：
+                            // 候选数要如实反映"能播多少张"，随机选择也不能选中
+                            // 一个注定播不了的文件。
+                            if candidate_decision(&entry, &filter) == CandidateDecision::Keep {
+                                candidates.push(entry);
                             }
                         }
                     }
@@ -885,7 +697,7 @@ pub fn build_plans(
             let fit = playlist.map(|p| p.fit_mode).unwrap_or(settings.general.fit_mode);
 
             log::info!(
-                "屏幕 {}（{}x{}）：{}{}，间隔 {} 秒，{}",
+                "屏幕 {}（{}x{}）：{}，间隔 {} 秒，{}",
                 binding.monitor_name,
                 binding.width,
                 binding.height,
@@ -894,13 +706,6 @@ pub fn build_plans(
                     format!("固定单图（{}），不参与轮播", image.display())
                 } else {
                     format!("候选 {} 张", candidates.len())
-                },
-                // 只有真的排除了视频时才提这件事。否则用户会去猜
-                // "我图库里的视频去哪了"。
-                if single_image.is_none() && videos_skipped > 0 {
-                    format!("（另有 {videos_skipped} 个视频未计入，当前未启用视频壁纸）")
-                } else {
-                    String::new()
                 },
                 interval_seconds,
                 match fit {
@@ -983,42 +788,8 @@ pub fn aspect_within_bounds(
 mod tests {
     use super::*;
     use crate::config::FilterSettings;
-    use std::sync::Mutex as StdMutex;
 
-    /// 记录调用的假视频呈现器。
-    ///
-    /// 有了它，"视频路由"这件事可以在**无头环境下**被完整验证：
-    /// 不必建窗口、不必有显示器、不必有 D3D 设备。
-    /// 这正是把视频呈现抽成 trait 的收益。
-    #[derive(Default)]
-    struct RecordingVideo {
-        played: StdMutex<Vec<(String, String)>>,
-        stopped: StdMutex<Vec<String>>,
-        /// 让 play 失败，用于验证错误会被如实报出来。
-        fail_play: bool,
-    }
-
-    impl VideoPresenter for RecordingVideo {
-        fn play(&self, monitor: &str, file: &std::path::Path) -> std::result::Result<(), String> {
-            if self.fail_play {
-                return Err("假装播放失败".to_string());
-            }
-            self.played
-                .lock()
-                .unwrap()
-                .push((monitor.to_string(), file.display().to_string()));
-            Ok(())
-        }
-        fn stop(&self, monitor: &str) -> std::result::Result<(), String> {
-            self.stopped.lock().unwrap().push(monitor.to_string());
-            Ok(())
-        }
-    }
-
-    /// 造一个不碰真实桌面的 sink。
-    ///
-    /// `bindings` 在这里只用于"查得到这个名字"，视频路径不会真的去用设备路径，
-    /// 因此可以给一个假的。
+    /// 造一个假显示器绑定，供只验证缓存/产物的测试用。
     fn fake_binding() -> ScreenBinding {
         ScreenBinding {
             monitor_name: r"\\.\DISPLAY1".to_string(),
@@ -1031,15 +802,7 @@ mod tests {
         }
     }
 
-    fn sink_with(presenter: Box<dyn VideoPresenter>) -> DesktopSink {
-        DesktopSink::with_video(
-            vec![fake_binding()],
-            std::env::temp_dir().join("wwp-engine-test"),
-            presenter,
-        )
-    }
-
-    /// 造一条视频索引记录。
+    /// 造一条旧索引里的视频记录（视频壁纸移除前留下的索引可能有它）。
     fn video_entry(w: u32, h: u32) -> LibraryEntry {
         LibraryEntry {
             p: format!("C:/clips/{w}x{h}.mp4"),
@@ -1055,44 +818,17 @@ mod tests {
     }
 
     #[test]
-    fn videos_are_not_candidates_when_video_wallpaper_is_disabled() {
-        // **首版的核心契约**：视频壁纸关闭时，视频不进候选列表。
-        //
-        // 为什么必须在候选阶段排除而不是等到换纸时再跳过：
-        // 候选列表就是随机选择的数据源。如果视频留在里面，随机选中它之后
-        // 才发现播不了，用户会看到"该换纸了但画面没动"的空档——
-        // 而那个空档在日志之外没有任何解释。
+    fn images_are_candidates_but_legacy_video_entries_are_not() {
         let plain = FilterSettings::default();
         assert_eq!(
-            candidate_decision(&video_entry(1920, 1080), false, &plain),
-            CandidateDecision::SkipVideo,
-            "视频关闭时应当被标为「跳过视频」，而不是悄悄混进候选"
-        );
-        // 单独一个分支（而不是与 FilteredOut 合并）的意义就在这里：
-        // 日志要能说出"另有 N 个视频未计入"。
-    }
-
-    #[test]
-    fn videos_become_candidates_when_the_switch_is_on() {
-        // 反过来也要成立，否则开关就只有一半作用。
-        let plain = FilterSettings::default();
-        assert_eq!(
-            candidate_decision(&video_entry(1920, 1080), true, &plain),
+            candidate_decision(&entry(1920, 1080), &plain),
             CandidateDecision::Keep
         );
-    }
-
-    #[test]
-    fn images_are_unaffected_by_the_video_switch() {
-        // 这条守的是"改视频逻辑别把图片弄坏"。两种开关状态下图片都要照常进候选。
-        let plain = FilterSettings::default();
-        for video_enabled in [true, false] {
-            assert_eq!(
-                candidate_decision(&entry(1920, 1080), video_enabled, &plain),
-                CandidateDecision::Keep,
-                "video_enabled={video_enabled} 时图片都该进候选"
-            );
-        }
+        assert_eq!(
+            candidate_decision(&video_entry(1920, 1080), &plain),
+            CandidateDecision::FilteredOut,
+            "旧索引里的视频条目不能再进候选"
+        );
     }
 
     #[test]
@@ -1102,7 +838,7 @@ mod tests {
         let mut broken = entry(1920, 1080);
         broken.ok = 0;
         assert_eq!(
-            candidate_decision(&broken, true, &FilterSettings::default()),
+            candidate_decision(&broken, &FilterSettings::default()),
             CandidateDecision::FilteredOut
         );
     }
@@ -1123,7 +859,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            candidate_decision(&exactly_1_3, false, &min_only),
+            candidate_decision(&exactly_1_3, &min_only),
             CandidateDecision::Keep,
             "比值正好等于下限时应当通过（下限包含）"
         );
@@ -1134,19 +870,19 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            candidate_decision(&exactly_1_3, false, &max_only),
+            candidate_decision(&exactly_1_3, &max_only),
             CandidateDecision::FilteredOut,
             "比值正好等于上限时应当被排除（上限不包含）"
         );
 
         // 略微越过边界时也要排除，确认不是"整段都放行"。
         assert_eq!(
-            candidate_decision(&entry(1299, 1000), false, &min_only),
+            candidate_decision(&entry(1299, 1000), &min_only),
             CandidateDecision::FilteredOut,
             "略小于下限应当被排除"
         );
         assert_eq!(
-            candidate_decision(&entry(1301, 1000), false, &max_only),
+            candidate_decision(&entry(1301, 1000), &max_only),
             CandidateDecision::FilteredOut,
             "略大于上限应当被排除"
         );
@@ -1175,115 +911,14 @@ mod tests {
             entry(1301, 1000), // 1.301
             entry(3000, 1000), // 3.0
         ] {
-            let in_lower = candidate_decision(&sample, false, &lower) == CandidateDecision::Keep;
-            let in_upper = candidate_decision(&sample, false, &upper) == CandidateDecision::Keep;
+            let in_lower = candidate_decision(&sample, &lower) == CandidateDecision::Keep;
+            let in_upper = candidate_decision(&sample, &upper) == CandidateDecision::Keep;
             assert!(
                 in_lower ^ in_upper,
                 "比例 {:.3} 的图应当恰好落进两块屏之一，实际 lower={in_lower} upper={in_upper}",
                 sample.aspect()
             );
         }
-    }
-
-    #[test]
-    fn the_screen_filter_still_applies_to_videos() {
-        // 视频启用时筛选条件对它同样有效（否则"只要横图"会漏过竖屏视频）。
-        let only_landscape = FilterSettings {
-            aspect_min: Some(1.5),
-            ..Default::default()
-        };
-        assert_eq!(
-            candidate_decision(&video_entry(1080, 1920), true, &only_landscape),
-            CandidateDecision::FilteredOut,
-            "竖屏视频不该通过「只要横图」"
-        );
-        assert_eq!(
-            candidate_decision(&video_entry(1920, 1080), true, &only_landscape),
-            CandidateDecision::Keep
-        );
-    }
-
-    #[test]
-    fn video_file_is_routed_to_the_video_presenter_not_the_image_path() {
-        // 这条守的是"视频进了图库之后引擎仍把它当图片"这个问题：
-        // `image` crate 读不了 MP4，会表现成"反复选中同一个文件、反复失败"。
-        let sink = sink_with(Box::new(RecordingVideo::default()));
-        let video = std::path::Path::new(r"C:\pics\clip.mp4");
-
-        let result = sink.apply(r"\\.\DISPLAY1", video);
-        assert!(result.is_ok(), "视频应当被接受：{result:?}");
-
-        // 走的是视频路径的旁证：同一个视频再来一次仍然成功。
-        // 若走的是图片路径，这里会因为没有真实设备路径而失败。
-        let again = sink.apply(r"\\.\DISPLAY1", video);
-        assert!(
-            again.is_ok(),
-            "同一个视频再次应用应当成功（且不重启播放）：{again:?}"
-        );
-    }
-
-    #[test]
-    fn switching_from_video_to_image_stops_the_video_first() {
-        // 不停视频的后果很具体：视频画面会一直盖在新设的静态壁纸上，
-        // 用户看到"换了图但屏幕没变"。
-        let sink = sink_with(Box::new(RecordingVideo::default()));
-
-        sink.apply(r"\\.\DISPLAY1", std::path::Path::new(r"C:\pics\clip.mp4"))
-            .expect("视频应当被接受");
-
-        // 再切回图片。图片本身会因为假设备路径而失败——这没关系，
-        // 我们要验的是"在尝试设图片之前已经把视频停了"。
-        let image_result = sink.apply(r"\\.\DISPLAY1", std::path::Path::new(r"C:\pics\a.png"));
-        assert!(
-            image_result.is_err(),
-            "假设备路径下设置图片应当失败，这正好说明它确实走了图片路径"
-        );
-
-        // 再切回视频时应当重新开始播放（说明之前的状态被清掉了）
-        let back = sink.apply(r"\\.\DISPLAY1", std::path::Path::new(r"C:\pics\clip.mp4"));
-        assert!(back.is_ok(), "切回视频应当成功：{back:?}");
-    }
-
-    #[test]
-    fn video_presenter_failure_is_reported_not_swallowed() {
-        // 假装成功会把"视频播不了"记成"换纸成功"，那种沉默的失败最难排查。
-        let mut presenter = RecordingVideo::default();
-        presenter.fail_play = true;
-        let sink = sink_with(Box::new(presenter));
-
-        let result = sink.apply(r"\\.\DISPLAY1", std::path::Path::new(r"C:\pics\clip.mp4"));
-        let error = result.expect_err("呈现器失败必须被报出来，不能吞掉");
-        assert!(
-            error.contains("假装播放失败"),
-            "错误信息应当带上呈现器给出的原因，实际是：{error}"
-        );
-    }
-
-    #[test]
-    fn unknown_monitor_is_rejected_before_touching_the_video_presenter() {
-        let sink = sink_with(Box::new(RecordingVideo::default()));
-        let result = sink.apply(r"\\.\DISPLAY9", std::path::Path::new(r"C:\pics\clip.mp4"));
-        let error = result.expect_err("不存在的屏应当被拒绝");
-        assert!(
-            error.contains("找不到显示器"),
-            "应当在调用呈现器之前就拒绝，实际是：{error}"
-        );
-    }
-
-    #[test]
-    fn no_video_presenter_gives_a_clear_error_instead_of_pretending() {
-        // 没有桌面层时（纯静态模式），视频必须报出清晰的原因，
-        // 而不是"成功但其实什么都没做"。
-        let sink = DesktopSink::new(
-            vec![fake_binding()],
-            std::env::temp_dir().join("wwp-engine-test"),
-        );
-        let result = sink.apply(r"\\.\DISPLAY1", std::path::Path::new(r"C:\pics\clip.mp4"));
-        let error = result.expect_err("没有视频呈现时必须报错");
-        assert!(
-            error.contains("没有可用的视频呈现"),
-            "应当明确说明原因，实际是：{error}"
-        );
     }
 
     /// 造一张能真的解码的小 PNG（`prepare` 要读图片头再解码整图）。

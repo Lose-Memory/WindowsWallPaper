@@ -223,7 +223,12 @@ pub struct ScreenMemory {
 /// 引擎不直接碰壁纸接口，是为了让"每屏独立轮播"这件事可以脱离显示器与 COM 单测。
 pub trait WallpaperSink: Send + Sync {
     /// 把某块屏换成给定文件。返回实际耗时（毫秒）或错误信息。
-    fn apply(&self, monitor_name: &str, file: &std::path::Path) -> Result<u64, String>;
+    fn apply(
+        &self,
+        monitor_name: &str,
+        file: &std::path::Path,
+        fit: FitMode,
+    ) -> Result<u64, String>;
 
     /// 把某块屏设成"固定单图"（不轮播的那张）。
     ///
@@ -237,9 +242,9 @@ pub trait WallpaperSink: Send + Sync {
         &self,
         monitor_name: &str,
         file: &std::path::Path,
-        _fit: FitMode,
+        fit: FitMode,
     ) -> Result<u64, String> {
-        self.apply(monitor_name, file)
+        self.apply(monitor_name, file, fit)
     }
 }
 
@@ -1420,7 +1425,7 @@ fn advance(
 
     // 文件可能在扫描之后被删掉或被移动。交给 sink 去报错，并记为 last_error。
     let source = std::path::PathBuf::from(&entry.p);
-    match sink.apply(&runtime.plan.monitor_name, &source) {
+    match sink.apply(&runtime.plan.monitor_name, &source, runtime.plan.fit) {
         Ok(millis) => {
             let mut state = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
             state.current = Some(entry.p.clone());
@@ -1530,6 +1535,8 @@ mod tests {
     struct RecordingSink {
         calls: Mutex<Vec<(String, std::path::PathBuf)>>,
         applied: AtomicU64,
+        /// 每次换纸收到的填充方式（验证每屏的 fill/fit 真的传到了 sink）。
+        fits: Mutex<Vec<FitMode>>,
         /// 让**某一块屏**的 apply 睡这么久，用来模拟"这块屏解码慢"。
         ///
         /// 按屏设而不是"所有屏一起慢"：这条链路上要验证的正是
@@ -1542,6 +1549,7 @@ mod tests {
             let concrete = Arc::new(RecordingSink {
                 calls: Mutex::new(Vec::new()),
                 applied: AtomicU64::new(0),
+                fits: Mutex::new(Vec::new()),
                 delays: Mutex::new(std::collections::HashMap::new()),
             });
             let as_trait: Arc<dyn WallpaperSink> = concrete.clone();
@@ -1557,6 +1565,10 @@ mod tests {
                 .collect()
         }
 
+        fn applied_fits(&self) -> Vec<FitMode> {
+            self.fits.lock().unwrap().clone()
+        }
+
         fn set_delay(&self, monitor: &str, delay: Duration) {
             self.delays
                 .lock()
@@ -1566,7 +1578,12 @@ mod tests {
     }
 
     impl WallpaperSink for RecordingSink {
-        fn apply(&self, monitor: &str, file: &std::path::Path) -> Result<u64, String> {
+        fn apply(
+            &self,
+            monitor: &str,
+            file: &std::path::Path,
+            fit: FitMode,
+        ) -> Result<u64, String> {
             let delay = self
                 .delays
                 .lock()
@@ -1581,6 +1598,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((monitor.to_string(), file.to_path_buf()));
+            self.fits.lock().unwrap().push(fit);
             self.applied.fetch_add(1, Ordering::SeqCst);
             Ok(3)
         }
@@ -2058,7 +2076,7 @@ mod tests {
         // **用户 2026-12 的要求的另一半**："如果不符合，则切换下一张"。
         // 编辑后不再符合（横图被裁成竖图）→ 走正常的序列下一张，
         // 位置前进、计数 +1。
-        let (sink, sink_trait) = RecordingSink::new();
+        let (_, sink_trait) = RecordingSink::new();
         let mut screen_plan = plan("screen-a", 3600, 5);
         screen_plan.aspect_min = Some(1.0);
         let playback = Playback::new(vec![screen_plan]);
@@ -2085,7 +2103,7 @@ mod tests {
     #[test]
     fn editing_without_any_aspect_bounds_always_refreshes() {
         // 没配长宽比筛选的屏（默认）什么图都接受："还符合"恒成立。
-        let (sink, sink_trait) = RecordingSink::new();
+        let (_, sink_trait) = RecordingSink::new();
         let playback = Playback::new(vec![plan("screen-a", 3600, 5)]);
         playback.apply_all(&sink_trait);
         let current = state_of(&playback, "screen-a").current.clone().unwrap();
@@ -2095,6 +2113,23 @@ mod tests {
         assert_eq!(
             state_of(&playback, "screen-a").current.as_deref(),
             Some(current.as_str())
+        );
+    }
+
+    #[test]
+    fn each_screen_passes_its_playlist_fit_mode_to_the_sink() {
+        let (sink, sink_trait) = RecordingSink::new();
+        let mut stretch = plan("screen-a", 3600, 2);
+        stretch.fit = FitMode::Stretch;
+        let mut fit = plan("screen-b", 3600, 2);
+        fit.fit = FitMode::Fit;
+        let playback = Playback::new(vec![stretch, fit]);
+
+        playback.apply_all(&sink_trait);
+        assert_eq!(
+            sink.applied_fits(),
+            vec![FitMode::Stretch, FitMode::Fit],
+            "每块屏的填充方式必须随换纸传给 sink（曾经漏传，永远退化成 Fill）"
         );
     }
 
@@ -2600,7 +2635,12 @@ mod tests {
     fn failure_is_recorded_in_state_without_incrementing_changes() {
         struct FailingSink;
         impl WallpaperSink for FailingSink {
-            fn apply(&self, _monitor: &str, _file: &std::path::Path) -> Result<u64, String> {
+            fn apply(
+                &self,
+                _monitor: &str,
+                _file: &std::path::Path,
+                _fit: FitMode,
+            ) -> Result<u64, String> {
                 Err("磁盘满了".to_string())
             }
         }

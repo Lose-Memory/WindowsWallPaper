@@ -52,33 +52,6 @@ impl Default for FitMode {
     }
 }
 
-/// 硬件渲染层（视频壁纸）所用的宿主窗口形态。
-///
-/// 这不是一个"风格偏好"，而是一个**兼容性开关**：两种形态在系统里的合成路径不同。
-///
-/// - `Child`：把窗口挂成 `Progman` 的子窗口。实现最自然，位置与 z 序都正确，
-///   但**它的 DirectComposition 内容在本机看不到**（疑点是 Progman 的子窗口
-///   由 Progman 自己绘制、不经过 DWM 的窗口重定向）。
-/// - `TopLevel`：自己建顶层窗口并压到 z 序底部（`Progman` 正上方）。
-///   实测 z 序与位置都正确，而且是真正的顶层窗口，会经过 DWM 合成——
-///   上轮的对照实验证明顶层窗口的 DComp 内容能被看到。
-///
-/// 默认用 `TopLevel`：它符合"内容要经过 DWM 合成"这个已知条件。
-/// 保留 `Child` 是为了对比与回退，而不是因为它在功能上等价。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum LayerModeSetting {
-    Child,
-    #[serde(alias = "top", alias = "top-level")]
-    Toplevel,
-}
-
-impl Default for LayerModeSetting {
-    fn default() -> Self {
-        LayerModeSetting::Toplevel
-    }
-}
-
 /// 单击托盘图标要做什么。
 ///
 /// ## 为什么做成设置项
@@ -121,39 +94,6 @@ pub struct General {
     pub interval_seconds: u64,
     pub fit_mode: FitMode,
     pub minimize_to_tray: bool,
-    /// 硬件渲染层的宿主窗口形态。见 [`LayerModeSetting`]。
-    pub layer_mode: LayerModeSetting,
-    /// 视频壁纸的音量，0 ~ 100 的整数百分比。
-    ///
-    /// 用整数百分比而不是 0.0~1.0 的浮点：界面上的滑块本来就是整数档，
-    /// 用整数能避免浮点往返造成的"显示 42% 实际 41.999%"这类不一致；
-    /// 而且 TOML 里的整数比浮点更不容易被手改坏。
-    ///
-    /// `serde(default)` 让旧设置文件（没有这个字段）能读进来并取默认值——
-    /// 不加的话升级后用户的设置会**整个解析失败**，那比丢一个音量值严重得多。
-    #[serde(default = "default_volume_percent")]
-    pub volume_percent: u32,
-    /// 是否静音。
-    #[serde(default)]
-    pub muted: bool,
-    /// 是否启用视频壁纸。
-    ///
-    /// ## 为什么首版默认关闭
-    ///
-    /// 视频壁纸需要在每块屏上创建一层铺满的**不透明**宿主窗口来画帧。
-    /// 图片壁纸由系统渲染，完全不需要它。因此"只播图片"时那层窗口
-    /// 不仅没用，还会**盖住系统壁纸**——用户看到的是一片灰色。
-    ///
-    /// 做成开关而不是删掉代码有两个好处：
-    /// 1. 首版只走图片路径，没有那层窗口，行为简单可靠；
-    /// 2. 视频相关的代码与实测结论都保留着，将来打开即可，
-    ///    不必重新踩一遍窗口、合成、解码、音画同步那些坑。
-    ///
-    /// `serde(default)` 让没有这个字段的旧设置文件也能读进来（取 `false`）。
-    /// 这个默认值必须与 `Default::default()` 保持一致，否则"新建配置"
-    /// 与"读旧配置"会得到不同的行为。
-    #[serde(default = "default_video_enabled")]
-    pub video_enabled: bool,
     /// 启动后是否自动接管壁纸并开始轮播。
     ///
     /// ## 为什么默认开启，但**不是**无条件自动开始
@@ -373,29 +313,12 @@ fn default_switch_playlists_hotkey() -> String {
     "Ctrl+Alt+Shift+L".to_string()
 }
 
-/// 首版默认**不启用**视频壁纸。理由见 [`General::video_enabled`]。
-fn default_video_enabled() -> bool {
-    false
-}
-
-/// 默认音量：100%。
-///
-/// 选 100 而不是"某个温和的值"：用户没调过音量时应当听到原声。
-/// 替用户把音量调小会让人以为视频本身没声音。
-fn default_volume_percent() -> u32 {
-    100
-}
-
 impl Default for General {
     fn default() -> Self {
         General {
             interval_seconds: default_interval_seconds(),
             fit_mode: FitMode::Fill,
             minimize_to_tray: true,
-            layer_mode: LayerModeSetting::default(),
-            volume_percent: default_volume_percent(),
-            muted: false,
-            video_enabled: default_video_enabled(),
             auto_start: default_auto_start(),
             start_minimized: default_start_minimized(),
             pause_on_fullscreen: false,
@@ -731,29 +654,6 @@ impl Settings {
         targets
     }
 
-    /// 生成一个在现有列表里不重复的 id。
-    ///
-    /// 用递增计数而不是随机串：用户手改配置时要能看懂 id 是什么，
-    /// 而且递增不会有"撞了同一个随机数"的隐患。
-    pub fn next_playlist_id(&self) -> String {
-        let mut n = self.playlists.len() + 1;
-        loop {
-            let candidate = format!("list{n}");
-            if !self.playlists.iter().any(|p| p.id == candidate) {
-                return candidate;
-            }
-            n += 1;
-        }
-    }
-
-    /// 找出引用了某个图库路径的播放列表。用于在移除图库前提示影响面。
-    pub fn playlists_using(&self, library: &Path) -> Vec<&Playlist> {
-        self.playlists
-            .iter()
-            .filter(|p| p.libraries.iter().any(|l| l == library))
-            .collect()
-    }
-
     /// 把"播放列表引用了、但图库清单里没有"的目录补进图库清单，并去掉重复项。
     ///
     /// ## 为什么必须有这一步（升级路径）
@@ -929,10 +829,6 @@ const HEADER: &str = r#"# WindowsWallPaper 设置
 #                     （仍可还原）。在回收站页设置。
 #   sidebar_width     左侧导航栏宽度（CSS 像素，120 ~ 320，默认 164）。
 #                     拖界面左侧栏右边缘调整，松手即保存。
-#   layer_mode        硬件渲染层的宿主窗口形态：toplevel | child（视频壁纸用，当前不启用）
-#   volume_percent    视频壁纸的音量，0 ~ 100（当前不启用）
-#   muted             是否静音（当前不启用）
-#   video_enabled     是否启用视频壁纸（当前固定 false）
 #
 # [[playlists]]       播放列表：一个列表可关联多个图库
 #   id                稳定标识，界面改名字不会让"哪块屏在用哪个列表"失效
@@ -991,25 +887,6 @@ fn render_toml(settings: &Settings) -> String {
     out.push_str(&format!(
         "minimize_to_tray = {}\n",
         settings.general.minimize_to_tray
-    ));
-    out.push_str(&format!(
-        "layer_mode = {}\n",
-        toml_string(match settings.general.layer_mode {
-            LayerModeSetting::Child => "child",
-            LayerModeSetting::Toplevel => "toplevel",
-        })
-    ));
-    // 音量夹在 0..=100：手改过的设置文件可能写着 500，
-    // 而 500% 会让音频严重削顶失真。读进来时夹住比拒绝整个文件更合适。
-    out.push_str(&format!(
-        "volume_percent = {}\n",
-        settings.general.volume_percent.min(100)
-    ));
-    out.push_str(&format!("muted = {}\n", settings.general.muted));
-    // 视频开关也写出来：用户在文件里能直接看到它、也方便手工打开。
-    out.push_str(&format!(
-        "video_enabled = {}\n",
-        settings.general.video_enabled
     ));
     // 启动自动接管。写出来让用户能一眼看到它的当前值。
     out.push_str(&format!(
@@ -1207,47 +1084,20 @@ mod tests {
     }
 
     #[test]
-    fn older_settings_without_audio_fields_still_load() {
-        // **升级路径的回归测试**：音量与静音是新增字段。
-        // 如果它们没有 `#[serde(default)]`，用户手上那份旧 settings.toml
-        // 会**整个解析失败**——那比丢一个音量值严重得多：
-        // 图库、每屏设置、排除规则会全部退回默认值。
-        //
-        // 这里写一份"旧版本会写出来的"设置（只有 general 里旧有的键）验证能读进来。
-        let path = temp_path("older-no-audio");
-        // 故意带上已删除的 order：旧配置文件里有它，它必须被安静忽略，
-        // 而不是让整份设置解析失败（那会连图库与每屏设置一起丢）。
+    fn older_settings_with_removed_fields_still_load() {
+        // 旧配置文件里可能有已删除的键（order、视频相关的四个字段）。
+        // 它们必须被安静忽略，而不是让整份设置解析失败。
+        let path = temp_path("older-with-removed-fields");
         fs::write(
             &path,
             "[general]\ninterval_seconds = 42\norder = 'random'\n\
-             fit_mode = 'fill'\nminimize_to_tray = true\nlayer_mode = 'toplevel'\n",
+             fit_mode = 'fill'\nminimize_to_tray = true\nlayer_mode = 'toplevel'\n\
+             volume_percent = 37\nmuted = true\nvideo_enabled = true\n",
         )
         .unwrap();
 
         let settings = Settings::load_or_create(&path).expect("旧设置文件必须能读进来");
         assert_eq!(settings.general.interval_seconds, 42, "已有字段要保留");
-        assert_eq!(
-            settings.general.volume_percent, 100,
-            "缺失的音量字段应当取默认值 100（用户没调过就听原声）"
-        );
-        assert!(!settings.general.muted, "缺失的静音字段默认不静音");
-
-        let _ = fs::remove_file(&path);
-    }
-
-    #[test]
-    fn audio_settings_survive_a_save_and_load_round_trip() {
-        // 音量是整数百分比、静音是布尔。渲染再解析必须一模一样，
-        // 否则"调了音量、重启变回 100%"这种问题会很难查。
-        let path = temp_path("audio-roundtrip");
-        let mut settings = Settings::default();
-        settings.general.volume_percent = 37;
-        settings.general.muted = true;
-        settings.save(&path).unwrap();
-
-        let reloaded = Settings::load_or_create(&path).unwrap();
-        assert_eq!(reloaded.general.volume_percent, 37);
-        assert!(reloaded.general.muted);
 
         let _ = fs::remove_file(&path);
     }

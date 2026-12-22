@@ -338,15 +338,6 @@ body {
   font-size: 12px;
 }
 
-.wwp-ul {
-  margin: 6px 0 0;
-  padding-left: 18px;
-}
-
-.wwp-ul li {
-  margin: 2px 0;
-}
-
 /* ---------- 卡片与行 ---------- */
 /*
  * 每张卡片顶部都有一道**强调色渐变**（用户 2026-10-05 的要求）。
@@ -882,22 +873,15 @@ select.wwp-input option:checked {
 }
 
 /*
- * "当前显示"那一块可以点：点一下把完整路径复制到剪贴板。
+ * 播放页预览格里那行路径可以点：打开它所在的文件夹并选中该文件。
  *
- * 视觉上必须让人看出它是可点的（否则这就是一个"藏起来的功能"）：
- * 用虚线下划线 + 指针光标，悬停时换成强调色。底下的 `.wwp-stat` 不加背景，
- * 因此这里补一个很淡的悬停底色，让可点范围一目了然。
- *
- * `.wwp-shot-copy` 是播放页预览格里那行路径（2026-10 起"当前显示"从数据小块
- * 升级成了预览格）：同一件事的两种呈现，样式必须一致，否则用户会以为
- * 预览格里的路径不可点。
+ * 视觉上必须让人看出它是可点的：用虚线下划线 + 指针光标，悬停时换成强调色。
  *
  * 2026-10 追加、1.11.0 改动：预览格里**缩略图**与**路径行**现在是两个各自
- * 独立的点击目标（点图 = 打开这张图 / 切到这一张，点路径 = 打开它所在的文件夹
+ * 独立的点击目标（点图 = 用默认看图程序打开这张图，点路径 = 打开它所在的文件夹
  * 并选中它）。因此这条路的下划线只表示"这一行可点"，缩略图那一边的悬停/按下
  * 反馈由 `.wwp-shot-openable` 给（见下）——不要再把整格当成一个点击目标。
  */
-.wwp-stat-copy,
 .wwp-shot-copy {
   cursor: pointer;
   text-decoration: underline dotted var(--wwp-faint);
@@ -906,13 +890,11 @@ select.wwp-input option:checked {
   transition: color 120ms ease, background 120ms ease;
 }
 
-.wwp-stat-copy:hover,
 .wwp-shot-copy:hover {
   color: var(--wwp-accent);
   background: var(--wwp-accent-soft);
 }
 
-.wwp-stat-copy:active,
 .wwp-shot-copy:active {
   transform: translateY(1px);
 }
@@ -1307,33 +1289,6 @@ select.wwp-input option:checked {
 
 .wwp-sample:first-child {
   border-top: 0;
-}
-
-/* ---------- 排除规则 ---------- */
-.wwp-rule-group {
-  margin-bottom: 12px;
-}
-
-.wwp-rule-title {
-  font-size: 12px;
-  color: var(--wwp-dim);
-  margin-bottom: 6px;
-}
-
-.wwp-rules {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.wwp-code {
-  font-family: Consolas, "Cascadia Mono", monospace;
-  font-size: 12px;
-  background: var(--wwp-surface);
-  border: 1px solid var(--wwp-border-soft);
-  border-radius: 6px;
-  padding: 2px 7px;
-  user-select: text;
 }
 
 /* ---------- 播放页 ---------- */

@@ -2,13 +2,9 @@ import React from "react";
 import { api, type ImageOffset } from "../api";
 import { Tooltip } from "./Tooltip";
 
-/** 预览框里的几何：图片内容在框中的位置 + 实际屏幕显示范围（1.17.0）。 */
+/** 预览框里的几何：实际屏幕显示范围。 */
 interface RangeGeometry {
-  content: { left: number; top: number; width: number; height: number };
   range: { left: number; top: number; width: number; height: number };
-  /** 水平/垂直溢出比例（0 = 该方向没有可移动余量）。 */
-  freeX: number;
-  freeY: number;
   movable: boolean;
 }
 
@@ -80,10 +76,7 @@ export function computeRangeGeometry(
     height: content.height * visibleHeightFraction,
   };
   return {
-    content,
     range,
-    freeX,
-    freeY,
     movable: fitMode === "fill" && (freeX > 1e-6 || freeY > 1e-6),
   };
 }
@@ -190,7 +183,7 @@ export function WallpaperShot({
    */
   onCopyName?: () => void;
 }) {
-  const shot = useThumbnail(path, refreshKey);
+  const shot = useThumbnail(path);
   const frameRef = React.useRef<HTMLDivElement | null>(null);
   const [frameSize, setFrameSize] = React.useState({ width: 0, height: 0 });
   const [imageSize, setImageSize] = React.useState<{
@@ -478,20 +471,9 @@ const CACHE_LIMIT = 12;
  * 请求回来后写进缓存；若那时组件已经切到别的路径（或卸载了），就只更新缓存、
  * 不再触发重渲染——同一个路径以后再遇到时直接用缓存里的结果。
  */
-function useThumbnail(
-  path: string | null,
-  refreshKey?: number,
-): { url: string | null; error: string | null } {
+function useThumbnail(path: string | null): { url: string | null; error: string | null } {
   const cache = React.useRef(new Map<string, Shot>());
   const [, bump] = React.useState(0);
-
-  // 物理裁剪之后同一路径的内容变了、缓存键（前端按路径）失效：
-  // refreshKey 变化时清空整张表重新取（缩略图后端的键含 mtime/大小，会生成新图）。
-  React.useEffect(() => {
-    if (refreshKey === undefined) return;
-    cache.current.clear();
-    bump((value) => value + 1);
-  }, [refreshKey]);
 
   React.useEffect(() => {
     if (!path || cache.current.has(path)) {
@@ -530,7 +512,7 @@ function useThumbnail(
         cache.current.delete(path);
       }
     };
-  }, [path, refreshKey]);
+  }, [path]);
 
   if (!path) return { url: null, error: null };
   const hit = cache.current.get(path);

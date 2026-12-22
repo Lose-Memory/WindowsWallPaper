@@ -18,10 +18,10 @@ use walkdir::WalkDir;
 
 use super::exclude::{normalize, ExcludeMatcher};
 use super::index::{
-    self, IndexFile, IndexPaths, IndexStats, LibraryEntry, UnreadableSample,
+    self, IndexFile, IndexPaths, IndexStats, LibraryEntry,
 };
 use super::probe::{self, Probe};
-use crate::config::{ExcludeSettings, Settings};
+use crate::config::Settings;
 use crate::{Error, Result};
 
 /// 扫描参数。
@@ -638,7 +638,6 @@ pub fn scan_library(
                         }
                         entries.push(entry);
                         probe_stats.playable += local.playable;
-                        probe_stats.videos += local.videos;
                         probe_stats.unsupported += local.unsupported;
                         probe_stats.unreadable += local.unreadable;
                         // 用 take 而不是 drain：BTreeMap 没有 drain。
@@ -671,7 +670,6 @@ pub fn scan_library(
         }
 
         stats.playable += probe_stats.playable;
-        stats.videos += probe_stats.videos;
         stats.unsupported += probe_stats.unsupported;
         stats.unreadable += probe_stats.unreadable;
         for (format, count) in std::mem::take(&mut probe_stats.unsupported_formats) {
@@ -810,26 +808,6 @@ fn probe_one(candidate: &CandidateFile) -> (LibraryEntry, IndexStats) {
     let path_text = candidate.path.display().to_string();
     let mut stats = IndexStats::default();
 
-    // 视频走另一条探测路径：尺寸从**容器头**读，不用 Media Foundation
-    // （见 video_size 模块的说明——扫 5 万个文件时建立解码器代价太高）。
-    if crate::video_size::is_video_extension(&probe::extension_of(&candidate.path)) {
-        let size = crate::video_size::read_size(&candidate.path);
-        stats.playable = 1;
-        stats.videos = 1;
-        let entry = LibraryEntry {
-            p: path_text,
-            w: size.width,
-            h: size.height,
-            mt: candidate.mtime,
-            sz: candidate.size,
-            or: 1,
-            fmt: probe::extension_of(&candidate.path),
-            ok: 1,
-            kind: index::MediaKind::Video,
-        };
-        return (entry, stats);
-    }
-
     let entry = match probe::probe_file(&candidate.path) {
         Probe::Sized {
             width,
@@ -880,18 +858,6 @@ fn probe_one(candidate: &CandidateFile) -> (LibraryEntry, IndexStats) {
     };
 
     (entry, stats)
-}
-
-/// 只做排除规则的即时测试，不扫描。供"这条路径为什么没出现"的查询使用。
-pub fn test_exclusion(path: &Path, exclusions: &ExcludeSettings) -> Option<super::exclude::ExcludedBy> {
-    super::exclude::explain(exclusions, path)
-}
-
-/// 供统计展示：把失败样本排序后返回。
-pub fn sorted_unreadable(stats: &IndexStats) -> Vec<UnreadableSample> {
-    let mut samples = stats.unreadable_samples.clone();
-    samples.sort_by(|a, b| a.path.cmp(&b.path));
-    samples
 }
 
 #[cfg(test)]
@@ -986,8 +952,7 @@ mod tests {
         write_png(&root.join("a.png"), 1920, 1080);
         write_png(&root.join("sub").join("b.png"), 800, 600);
         fs::write(root.join("notes.txt"), "不是图片").unwrap();
-        // 这个 mp4 的内容是假的（32 个零字节），因此尺寸解析会走兜底值——
-        // 但它**必须**作为视频条目进索引，这是"视频壁纸接入图库"的关键。
+        // 视频壁纸已移除：mp4 与 .txt 一样直接忽略，不再进索引。
         fs::write(root.join("clip.mp4"), [0u8; 32]).unwrap();
 
         let settings = Settings::default();
@@ -1002,34 +967,18 @@ mod tests {
         .unwrap();
 
         assert!(!outcome.cancelled);
-        assert_eq!(outcome.entries.len(), 3, "两张图 + 一个视频");
-        assert_eq!(outcome.meta.stats.playable, 3, "视频也算可播放条目");
-        assert_eq!(outcome.meta.stats.videos, 1, "其中一个是视频");
+        assert_eq!(outcome.entries.len(), 2, "只有两张图");
+        assert_eq!(outcome.meta.stats.playable, 2);
         assert_eq!(outcome.meta.stats.files_seen, 4, "看到了 4 个文件");
         assert_eq!(
-            outcome.meta.stats.files_ignored, 1,
-            "只有 .txt 是非媒体文件；视频不再是'被忽略'"
+            outcome.meta.stats.files_ignored, 2,
+            ".txt 与 .mp4 都被忽略"
         );
         assert_eq!(outcome.meta.stats.unreadable, 0);
 
         // 尺寸应正确读出。
         let first = outcome.entries.iter().find(|e| e.p.ends_with("a.png")).unwrap();
         assert_eq!((first.w, first.h), (1920, 1080));
-
-        // 视频条目要有正确的类型标记与兜底尺寸（内容损坏时不能是 0x0）。
-        let video = outcome
-            .entries
-            .iter()
-            .find(|e| e.p.ends_with("clip.mp4"))
-            .expect("视频必须进索引");
-        assert!(video.is_video(), "mp4 条目应当被标记为视频");
-        assert!(video.is_playable(), "视频应当是可播放条目");
-        assert!(
-            video.w > 0 && video.h > 0,
-            "损坏的视频也要给出兜底尺寸，否则会被筛选条件全部排除（得到 {}x{}）",
-            video.w,
-            video.h
-        );
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&index_root);
