@@ -19,10 +19,10 @@ bun install                    # 前端依赖
 bun run typecheck              # 前端类型检查（必须过，api.ts 的协议类型是手写的）
 bun run app:dev                # 开发模式（前端热重载；改 Rust 要重启进程）
 cd src-tauri
-cargo test --workspace         # 全部测试，无头（当前 342 项，以 AGENTS.md §2 为准）
+cargo test --workspace         # 全部测试，无头（当前 362 项，以 AGENTS.md §2 为准）
 cargo test -p wwp-core <名称>  # 单个测试
 cd ..
-pwsh -File scripts\check-layout.ps1   # 前端排版自检：十一条数字判据 + 六页截图（假后端，不起 Rust）
+pwsh -File scripts\check-layout.ps1   # 前端排版自检：十三条数字判据 + 六页截图（假后端，不起 Rust）
 pwsh -File scripts\build-package.ps1  # ★ 交付构建的唯一入口（可加 -CleanData / -SkipBuild）
 ```
 
@@ -35,7 +35,7 @@ pwsh -File scripts\build-package.ps1  # ★ 交付构建的唯一入口（可加
    `pwsh -File scripts\build-package.ps1`。脚本还会校验"前端 invoke 的命令名 vs
    `generate_handler!` 注册名"一一对应。
 2. **`wwp-core` 不允许依赖 `tauri`**（有测试守着）：引擎必须能无头测试，
-   这是全部 342 项测试能随便跑的前提。
+   这是全部 362 项测试能随便跑的前提。
 3. **release 构建的 stdout 不可见**：一切排查看 `release\WindowsWallPaper\logs\app.log`。
 
 ## 架构（三层，边界明确）
@@ -57,7 +57,7 @@ pwsh -File scripts\build-package.ps1  # ★ 交付构建的唯一入口（可加
 - `settings.toml`：`libraries[]`（顶层裸键，**必须写在第一个 `[表]` 之前**，§7.16）→
   `[general]` → `[[playlists]]` → `[monitors.'设备路径']`。目录不存在**不拒绝保存**（§10.30）。
 - `data/`：`playback-state.json`（退出时记住每屏当前/下一张）、`window-state.json`、
-  `nsfw-state.json`；图库索引在 `data/index/*.jsonl`。
+  `nsfw-state.json`、`image-offsets.json`（每屏每图的取景偏移）；图库索引在 `data/index/*.jsonl`。
 - `layout-check/`：排版自检入口——假后端 + 真前端在 Chrome 里渲染，判据是**数字**
   不是截图（§9 第 1 条；判据要问"数到的东西有没有被真的用过一次"）。
 
@@ -72,7 +72,7 @@ pwsh -File scripts\build-package.ps1  # ★ 交付构建的唯一入口（可加
 
 - **全程中文**：界面、注释、提交信息、文档。
 - **不在项目之外下载任何东西**；需要联网的新依赖先问用户。
-- **从不动用户的文件**：图库路径只读；**任何情况下都不还原壁纸**（§10.10）。
+- **从不动用户的文件**：图库路径只读；唯一例外是用户明确要求的 Crop 物理裁剪——保存时原图先移进软件回收站备份，裁剪结果写回原路径原文件名。**任何情况下都不还原壁纸**（§10.10）。
 - **交付时清掉测试内容**（`build-package.ps1 -CleanData`，保留 `config/`）。
 - 用户会 C 和 Python、**不熟 Rust**：解释用架构语言，不要堆 Rust 术语。
 - 提交信息写清"为什么"；`git commit -m` 带 `<`/`>` 会被 PowerShell 当重定向，

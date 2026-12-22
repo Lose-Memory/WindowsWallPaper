@@ -15,7 +15,7 @@
 | **`AGENTS.md`**（本文件） | 状态、坑、约束、验证方法 | 3665 | **接手时先读这份** |
 | [CLAUDE.md](CLAUDE.md) | 快启动入口：常用命令、架构三层、硬约束缩编（指向 AGENTS.md） | 96 | **Claude Code 会话刚进来时读这份** |
 | [README.md](README.md) | 项目简介、快速开始、日常使用 | 80 | 要用这个软件 |
-| [TECHNICAL.md](TECHNICAL.md) | 构建、配置字段表、数据目录、命令行、实测与排查 | 871 | 要配置、构建或排查 |
+| [TECHNICAL.md](TECHNICAL.md) | 构建、配置字段表、数据目录、命令行、实测与排查 | 894 | 要配置、构建或排查 |
 | [`docs/设计规格.md`](docs/设计规格.md) | 现行架构与设计决策 | 557 | 要改这个软件 |
 | [`docs/技术备忘.md`](docs/技术备忘.md) | 实测知识、视频管线、风险收敛结论、**「程序会不会自己退出」的取证** | 1302 | 遇到 Windows API 怪现象 / 想捡起视频 / **程序"自己退出"了** |
 | [`docs/index-jsonl.md`](docs/index-jsonl.md) | 扫描产出的索引文件里每个字段的含义 | 103 | 想直接打开索引看、或要写脚本处理它 |
@@ -114,13 +114,13 @@
 | 项 | 值 |
 |---|---|
 | 分支 | **`main`（唯一分支）**。开源发布时重写过历史：旧的 112 个提交已删除，现在是一个全新的初始提交 |
-| 最新提交 | `d15c54e`（= 下方「最近几轮做了什么」的第一条，1.16.2） |
-| 提交总数 | 11（开源发布重写历史后的提交数） |
-| 测试 | **342 项通过**（外壳 45 + `wwp-core` 297） |
+| 最新提交 | `236f27b`（= 下方「最近几轮做了什么」的第一条，1.17.0） |
+| 提交总数 | 15（开源发布重写历史后的提交数，1.17.0 三项功能各一个提交 + 文档） |
+| 测试 | **362 项通过**（外壳 47 + `wwp-core` 315） |
 | 编译警告 | **0** |
 | 前端类型检查 | `bun run typecheck` 通过 |
-| 代码规模 | Rust 32065 行 / 46 文件；前端 9369 行 / 19 文件（另有 1 个图标 PNG） |
-| 跟踪文件 | 122 个（不含 `ref/`、`release/`、`node_modules/`） |
+| 代码规模 | Rust 33888 行 / 48 文件；前端 10555 行 / 20 文件（另有 1 个图标 PNG） |
+| 跟踪文件 | 126 个（不含 `ref/`、`release/`、`node_modules/`） |
 | 工作区 | 干净 |
 
 > **跟踪文件怎么数**：`git ls-files` 去掉 `ref/`、`release/`、`node_modules/` 三个前缀。
@@ -190,6 +190,10 @@ exe 被运行中的进程占着，复制会失败。替换后可以直接把它�
 ### 最近几轮做了什么
 
 ```
+236f27b  1.17.0：每屏 Crop 裁剪弹窗、英文按钮、预览点击设置、预览框显示范围拖动/滚轮
+          （分三个功能提交：0ac329c 侧栏 WWP+可调宽；b07f126 偏移文件与实时取景；
+          236f27b Crop 弹窗、按钮与设置）。完整设计见 §10.57、坑 §7.31。
+          362 项测试（47 + 315）；bun run typecheck 通过；check-layout 十三条判据通过。
 d15c54e  修好"删除壁纸之后，保存任何设置都会让两块屏一起换壁纸"（1.16.1 → 1.16.2）。
           用户报（原话大意）：主屏编辑一张图 → 主屏自动刷新（正常）；删除主屏那张 →
           主屏换下一张（正常）；但随后副屏也换了一张；再后来改回收站上限 30 → 10，
@@ -1057,7 +1061,8 @@ WindowsWallPaper/
 │       ├── PlaylistPage.tsx   列表页：新建/改名/间隔/填充/勾选图库（§10.25）
 │       ├── PlaylistManager.tsx 列表增删改 + **拖拽排序**（§10.33）+ 勾选已有图库（**不负责添加图库**，§10.2）
 │       ├── LibraryManager.tsx  图库清单（表格式）+ **新增/移除图库** + 目录树（在**所点那一行的下方**）
-│       ├── WallpaperShot.tsx  每屏的**壁纸预览**格（当前 / 下一张）：缩略图 + 路径 + 倒计时（§10.36）
+│       ├── WallpaperShot.tsx  每屏的**壁纸预览**格（当前 / 下一张）：缩略图 + 路径 + 倒计时 + 可拖动显示范围框（§10.36 / §10.57）
+│       ├── CropDialog.tsx     16:9 / 9:16 裁剪弹窗（拖动/锁比例缩放、保存并退出，§10.57）
 │       ├── TrashPage.tsx      **回收站相册**：缩略图 + 恢复（绿底）/ 删除（红底）+ 顶部全部删除（§10.32）
 │       ├── Toast.tsx / ScanToast.tsx / Tooltip.tsx
 │       └── ErrorBoundary.tsx
@@ -1097,6 +1102,8 @@ WindowsWallPaper/
 │           ├── trash.rs       软件回收站：条目目录 + origin.json（原位置）、恢复、送系统回收站、缩略图（§10.32）
 │           ├── shell.rs       用系统默认关联的程序打开一个文件，并打开所在文件夹并选中它（`ShellExecuteW` / `SHOpenFolderAndSelectItems` + `ComGuard`；回收站点缩略图开图 §10.43、点路径定位文件 §10.16 / §10.16.1）
 │           ├── cleanup.rs     清理程序目录：列出/删除壁纸缓存、缩略图、日志、崩溃报告（§10.45）
+│           ├── crop.rs        物理裁剪图片：16:9 / 9:16、备份进回收站、写回原路径（§10.57）
+│           ├── offset.rs      每屏每图的取景偏移（data/image-offsets.json）与 Fill 可见区域（§10.57）
 │           ├── base64.rs      手写的最小 base64（只为把缩略图塞进 data: URL，不引依赖）
 │           ├── video.rs / audio.rs / desktop_layer.rs  历史实验模块，**已无人调用**
 │           └── com.rs / error.rs / logfile.rs / monitors.rs / environment.rs
@@ -1181,7 +1188,8 @@ WindowsWallPaper/
 `pick_folder` / `pick_image` /
 `library_folder_tree` / `library_scan` / `library_scan_all` / `library_cancel_scan` / `library_scan_status` /
 `library_stats` / `library_entries` / `library_list` / `log_path` / `window_metrics` /
-`wallpaper_thumbnail` /
+`wallpaper_thumbnail` / `wallpaper_crop_preview` / `wallpaper_crop` /
+`wallpaper_offset_get` / `wallpaper_offset_set` /
 `settings_info` / `settings_update` / `settings_reload` / `playback_status` /
 `playback_start` / `playback_control` / `playback_screen_pause` / `playback_nsfw` /
 `playback_next_screen` / `playback_previous_screen` /
@@ -1197,7 +1205,7 @@ WindowsWallPaper/
 
 ```
 src-tauri$ cargo test --workspace
-  → 外壳 35 项 + wwp-core 272 项 = 307 项
+  → 外壳 47 项 + wwp-core 315 项 = 362 项
 ```
 
 `wwp-core` 的测试是**无头**的（不依赖 tauri、不碰真实壁纸），
@@ -1776,6 +1784,16 @@ fn set_due(playback: &Playback, name: &str, due: Instant) { … }
 > 顺带一笔：`MERGED_BLOCKS=6` 是**两块屏各三块**，所以 `MERGED_SAME_LINE=4`
 > 的含义是"每行只有两块进得去"，而不是"少了两块"。数一块的东西时先想清楚
 > 探针在几块屏上量。
+
+### 7.31 单图/NSFW 产物缓存键必须包含取景偏移（1.17.0）
+
+固定单图的产物会复用（`.src` 记录来源图），而 1.17.0 起同一张图可以有不同的取景偏移。
+若 `.src` 只记路径：先用偏移 `0.0` 生成一份、再调回居中，`reuse_if_fresh` 会命中旧
+产物、屏幕停在旧取景上。现在 `.src` 第二行记 `x,y`（无第二行的旧记录按居中），
+`record_matches` 同时比较路径与偏移；偏移变了必然重做。这一条与 §7.14（只看 mtime
+会复用错图）是同一类教训：**缓存键必须覆盖所有会改变输出的输入**。
+
+---
 
 ### 7.30 改"磁盘"的内容时，内存里**所有**同源副本都要当场同步（删壁纸 → 保存设置就换纸）
 
@@ -3509,6 +3527,50 @@ B（退出 NSFW 之后）：两块屏的当前与预告**与 A 逐字相同**
 
 ---
 
+### 10.57 1.17.0：Crop 裁剪、预览取景偏移与实时拖动、侧栏可调
+
+用户一轮提出并逐条确认：
+
+- **每屏按钮统一英文**：`Last / Next / Crop / Delete / Stop`（暂停后切 `Start`）；Crop
+  位于 Next 与 Delete 之间，显示条件与 Delete 相同（`running && !nsfw && !fixed`）。
+- **Click 预览图的行为做成全局设置** `[general].preview_click_action`（`view` 默认 /
+  `crop`）：两屏的「当前显示」与「下一张」缩略图都遵循它；「下一张」不再负责切换壁纸
+  （切换仍由每屏 Next / 全局下一张负责）。
+- **Crop 弹窗**（`CropDialog.tsx` + `wwp_core::crop`）：只支持 16:9 / 9:16，横屏默认
+  16:9、竖屏默认 9:16（可切换）；框可拖动、四角缩放锁比例。保存并退出时：
+  1. 原图先移进软件回收站（`Trash::store`，可恢复）；
+  2. 裁剪结果写回**原路径原文件名**：PNG/BMP 无损、WebP 无损编码、JPEG 质量 100；
+  3. 更新所有包含该图的图库索引条目（宽高/方向=1/格式/mtime/大小）；
+  4. 清掉该图所有屏幕的旧取景偏移、清掉编辑检测对它的旧基线（否则 1.5 秒后会被
+     当成外部编辑再刷新/切换一次）；
+  5. 按用户确认的规则处理播放队列（`decide_crop_route`）：
+     - 裁的是**当前图**且新比例仍符合本屏长宽比筛选（或固定单图）→ 立刻重画当前壁纸；
+     - 裁的是**当前图**但不符合 → `SkipCroppedCurrent`：移出本屏候选（位置接住旧预告）
+       并切到原预告的下一张；
+     - 裁的是**下一张**：桌面不动；不符合筛选则安静移出本屏序列并补一张新的下一张；
+     - 其它屏幕若因新比例不再符合筛选，同样静默移出候选（不立刻换它们的当前壁纸）。
+     不自动把新比例符合的图加入别的屏/播放列表（用户自己更新列表）。
+- **预览框「实际屏幕显示范围」框**：两屏的当前/下一张都画（`.wwp-shot-range`）；
+  Fill 且图片比例与屏幕不同、有溢出余量时可拖动/滚轮，否则框=整图且不拦截页面滚动。
+  - 拖动/滚轮只改**取景偏移**（非破坏性，原图不动），按「显示器名 + 归一化路径」存于
+    独立文件 `data/image-offsets.json`（不写进设置/播放列表/索引；重扫/重载/重启都保留）；
+  - 普通滚轮上 → 图像左移/框右移，下反之；Ctrl+滚轮上 → 图像上移/框下移，下反之；
+  - 拖「当前显示」用 `PlaybackCommand::RepositionCurrent` 实时重画当前屏（同一张图，
+    不动序列/倒计时/切换次数；请求只保留最新一个在途，避免拖动积压）；
+  - 拖「下一张」只保存偏移并移动框，桌面不动（用户选定方案 A）。
+  - 渲染层：`image_prep::prepare_with_offset` / `fit_to_canvas_with_offset`，SIMD 与标量
+    两条 Fill 路径都按偏移取景；`DesktopSink::with_offsets` 每次换纸按当前偏移裁切。
+- **左侧栏**：默认宽度 232 → 164px，右边缘可拖动调整（120~320px），松手写回
+  `[general].sidebar_width`（纯界面偏好）；品牌名从 WindowsWallPaper 缩成 `WWP`
+  （悬停显示全名）。
+- **验证**：`cargo test --workspace` 362 项（新增 20：offset 7、image_prep 偏移 4、
+  crop 4、reposition/skip 2、crop route/index 2、config sidebar/preview 1 等）；
+  `bun run typecheck` 通过；`check-layout.ps1` 升到 **13 条判据**（新增判据 12：
+  侧栏 164/WWP/可拖、四格范围框、滚轮与拖动偏移调用；判据 13：Crop 弹窗比例切换/
+  拖动/保存接线、设置=裁剪时点下一张也开弹窗、设置页下拉框写回）。
+
+---
+
 ### 10.56 每屏一对「上一张 / 下一张」按钮（1.16.0）
 
 用户的要求："为每块屏幕新增一个独立的上一张和下一张按钮，现在的上一张和下一张
@@ -3679,9 +3741,11 @@ B（退出 NSFW 之后）：两块屏的当前与预告**与 A 逐字相同**
 
 改完之后顺手把第 2 节的数字刷新一遍（提交号、测试数、代码行数）。
 
-**当前版本 1.16.2**（2026-12-13）：修好"删除壁纸之后再保存任何设置，
-两块屏会一起换壁纸"（根因是删除同步改了磁盘索引、而内存计划没跟着删，
-见「最近几轮做了什么」与 §7.30），按"修 bug → 修订号 +1"从 1.16.1 升上来。
+**当前版本 1.17.0**（2026-12-22）：新增每屏 Crop（16:9/9:16 裁剪弹窗）、
+预览框显示范围拖动/滚轮与独立偏移文件、预览点击行为设置、左侧栏可调宽与 WWP 品牌。
+按"加功能 → 次版本 +1"从 1.16.2 升上来（详见 §10.57）。
+历次版本与日期见 [`docs/版本说明.md`](docs/版本说明.md)——**那里是版本史的唯一出处**，
+本节只讲规矩与步长。
 历次版本与日期见 [`docs/版本说明.md`](docs/版本说明.md)——**那里是版本史的唯一出处**，
 本节只讲规矩与步长。
 
