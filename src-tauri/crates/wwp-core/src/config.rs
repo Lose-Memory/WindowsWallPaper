@@ -114,6 +114,31 @@ impl TrayClickAction {
     }
 }
 
+/// 点击播放页预览图（「当前显示」/「下一张」）时做什么（1.17.0）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PreviewClickAction {
+    /// 用系统默认看图程序打开这张图（默认，旧行为）。
+    View,
+    /// 打开裁剪弹窗。
+    Crop,
+}
+
+impl Default for PreviewClickAction {
+    fn default() -> Self {
+        PreviewClickAction::View
+    }
+}
+
+impl PreviewClickAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PreviewClickAction::View => "view",
+            PreviewClickAction::Crop => "crop",
+        }
+    }
+}
+
 /// 全局默认设置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -276,6 +301,9 @@ pub struct General {
     /// 它必须跨重启记住，而设置文件永远不在清理清单里。读旧配置时缺失即取默认。
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: u32,
+    /// 点击播放页预览图时做什么：查看（系统看图程序，默认）或裁剪（打开裁剪弹窗）。
+    #[serde(default)]
+    pub preview_click_action: PreviewClickAction,
     /// 单击托盘图标做什么。见 [`TrayClickAction`]。
     ///
     /// 缺失时取默认值（[`General`] 的容器级 `#[serde(default)]` 会从
@@ -408,6 +436,7 @@ impl Default for General {
             cleanup_expanded: default_cleanup_expanded(),
             trash_limit: default_trash_limit(),
             sidebar_width: default_sidebar_width(),
+            preview_click_action: PreviewClickAction::default(),
             tray_click_action: TrayClickAction::default(),
         }
     }
@@ -929,6 +958,8 @@ const HEADER: &str = r#"# WindowsWallPaper 设置
 #                     （仍可还原）。在回收站页设置。
 #   sidebar_width     左侧导航栏宽度（CSS 像素，120 ~ 320，默认 164）。
 #                     拖界面左侧栏右边缘调整，松手即保存。
+#   preview_click_action  点击播放页预览图（当前显示/下一张）时做什么：
+#                     view（系统看图程序，默认）| crop（打开裁剪弹窗）
 #   layer_mode        硬件渲染层的宿主窗口形态：toplevel | child（视频壁纸用，当前不启用）
 #   volume_percent    视频壁纸的音量，0 ~ 100（当前不启用）
 #   muted             是否静音（当前不启用）
@@ -1072,6 +1103,11 @@ fn render_toml(settings: &Settings) -> String {
     out.push_str(&format!(
         "sidebar_width = {}\n",
         clamp_sidebar_width(settings.general.sidebar_width)
+    ));
+    // 点击预览图的行为（查看 / 裁剪）。
+    out.push_str(&format!(
+        "preview_click_action = {}\n",
+        toml_string(settings.general.preview_click_action.as_str())
     ));
 
     for playlist in &settings.playlists {
@@ -1414,6 +1450,7 @@ mod tests {
         // 否则每次进设置页它都重新展开，而那一次展开要盘一遍目录。
         settings.general.cleanup_expanded = false;
         settings.general.sidebar_width = 208;
+        settings.general.preview_click_action = PreviewClickAction::Crop;
 
         settings.save(&path).unwrap();
         let text = fs::read_to_string(&path).unwrap();
@@ -1503,6 +1540,11 @@ mod tests {
             "「清理程序目录」展开过还是折叠过必须原样往返"
         );
         assert_eq!(back.general.sidebar_width, 208, "侧栏宽度必须原样往返");
+        assert_eq!(
+            back.general.preview_click_action,
+            PreviewClickAction::Crop,
+            "点击预览图的行为必须原样往返"
+        );
 
         let _ = fs::remove_file(&path);
     }
@@ -1516,11 +1558,16 @@ mod tests {
         assert_eq!(clamp_sidebar_width(0), 120);
         assert_eq!(clamp_sidebar_width(9999), 320);
         assert_eq!(General::default().sidebar_width, SIDEBAR_WIDTH_DEFAULT);
+        assert_eq!(
+            General::default().preview_click_action,
+            PreviewClickAction::View
+        );
 
         // 旧配置里没有 sidebar_width：必须能正常读进来并取默认值 164。
         let old = "\n[general]\ninterval_seconds = 30\n";
         let parsed: Settings = toml_edit::de::from_str(old).unwrap();
         assert_eq!(parsed.general.sidebar_width, SIDEBAR_WIDTH_DEFAULT);
+        assert_eq!(parsed.general.preview_click_action, PreviewClickAction::View);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    界面排版自检：六个页面各截一张图，并跑十一条客观判据。
+    界面排版自检：六个页面各截一张图，并跑十三条客观判据。
 
 .DESCRIPTION
     ## 为什么需要它
@@ -66,7 +66,7 @@
     跳过前端构建（刚构建过、只想重截图时用）。
 
 .PARAMETER NoShots
-    只跑十一条判据，不截图。
+    只跑十三条判据，不截图。
 #>
 [CmdletBinding()]
 param(
@@ -449,11 +449,16 @@ Write-Host "  $next"
 if ($next -notmatch 'NEXT_OPENABLE=2') {
     $failures += "「下一张」那格不可点（两块屏都该可点）：$next"
 }
-if ($next -notmatch 'NEXT_CALLS=1') {
-    $failures += "点一次「下一张」不该调用多次（或根本没调用）：$next"
+# 1.17.0：点「下一张」缩略图与「当前显示」一致，按设置走查看/裁剪；
+# 默认设置是查看 → open_file 打开的是那张预告的下一张，不再自己切换壁纸。
+if ($next -notmatch 'NEXT_OPEN_CALLS=1') {
+    $failures += "点一次「下一张」缩略图没有调用一次 open_file：$next"
 }
-if ($next -notmatch 'NEXT_ONLY_FIRST=true') {
-    $failures += "点第一块屏的「下一张」影响到了别的屏：$next"
+if ($next -notmatch 'NEXT_OPEN_OK=true') {
+    $failures += "点「下一张」缩略图打开的不是那张预告的下一张：$next"
+}
+if ($next -notmatch 'NEXT_SWITCH_CALLS=0') {
+    $failures += "点「下一张」缩略图仍然在切换壁纸（1.17.0 已改为按设置查看/裁剪）：$next"
 }
 # 1.11.0 起「下一张」下面那行路径只打开所在文件夹，**不再切换壁纸**。
 if ($next -notmatch 'NEXT_REVEAL_OK=true') {
@@ -464,9 +469,6 @@ if ($next -notmatch 'NEXT_REVEAL_NO_SWITCH=true') {
 }
 if ($next -notmatch 'NEXT_REVEAL_TOAST=已在资源管理器中打开并选中：') {
     $failures += "点「下一张」下面那行路径没有给出反馈：$next"
-}
-if ($next -notmatch 'NEXT_TOAST=已把这块屏切到下一张（另一块屏不动）') {
-    $failures += "点了「下一张」没有给出正确反馈：$next"
 }
 # --- 「当前显示」那格：点图 = 系统默认程序打开，点路径 = 打开所在文件夹 --------
 #
@@ -724,6 +726,18 @@ if ($screen -notmatch 'PSCREEN_PREV_BUTTONS=2') {
 if ($screen -notmatch 'PSCREEN_NEXT_BUTTONS=2') {
     $failures += "每屏的「下一张」按钮数不对（两块屏各一个）：$screen"
 }
+if ($screen -notmatch 'PSCREEN_CROP_BUTTONS=2') {
+    $failures += "每屏缺少 Crop 按钮（两块屏各一个）：$screen"
+}
+if ($screen -notmatch 'PSCREEN_DELETE_BUTTONS=2') {
+    $failures += "每屏的删除按钮没有改成 Delete：$screen"
+}
+if ($screen -notmatch 'PSCREEN_STOP_BUTTONS=1' -or $screen -notmatch 'PSCREEN_START_BUTTONS=1') {
+    $failures += "每屏的暂停/继续按钮应显示 Stop / Start（各一个）：$screen"
+}
+if ($screen -notmatch 'PSCREEN_FIRST_ORDER=Last,Next,Crop,Delete,Stop') {
+    $failures += "每屏按钮顺序应为 Last / Next / Crop / Delete / Stop：$screen"
+}
 if ($screen -notmatch 'PSCREEN_GLOBAL_PREV=true') {
     $failures += "顶部的全局「上一张」不见了（用户要求保留）：$screen"
 }
@@ -735,6 +749,100 @@ if ($screen -notmatch 'PSCREEN_PREV_CALL=true') {
 }
 if ($screen -notmatch 'PSCREEN_NEXT_CALL=true') {
     $failures += "点每屏的「下一张」调用的不是 playback_next_screen、或带错了显示器名：$screen"
+}
+
+# --- 判据 12：左侧栏宽度/品牌、预览范围框、滚轮与拖动（1.17.0）---------------
+Write-Step '判据 12：侧栏 WWP/164px、预览显示范围框拖动与滚轮'
+$ui = Get-Marker (Get-Dom '?page=playback&uiprobe=1') 'UI_SIDEBAR_W=[^<]*'
+Write-Host "  $ui"
+if ($ui -notmatch 'UI_SIDEBAR_W=164') {
+    $failures += "左侧栏默认宽度不是 164px：$ui"
+}
+if ($ui -notmatch 'UI_BRAND=WWP') {
+    $failures += "品牌名没有缩成 WWP：$ui"
+}
+if ($ui -notmatch 'UI_BRAND_TITLE=WindowsWallPaper') {
+    $failures += "品牌缩写缺少全名悬浮提示：$ui"
+}
+if ($ui -notmatch 'UI_RESIZER=true') {
+    $failures += "左侧栏没有可拖的宽度分隔线：$ui"
+}
+if ($ui -notmatch 'UI_RANGES=4') {
+    $failures += "两屏的当前/下一张没有都画出显示范围框：$ui"
+}
+if ($ui -notmatch 'UI_RANGES_MOVABLE=2') {
+    $failures += "可拖动的显示范围框数量不对（假数据里只有 fill 填充的那块屏的当前/下一张可动，应为 2）：$ui"
+}
+if ($ui -notmatch 'UI_RANGE_INSIDE=true') {
+    $failures += "显示范围框超出了预览图/预览框：$ui"
+}
+if ($ui -notmatch 'UI_WHEEL_UP_X=true' -or $ui -notmatch 'UI_WHEEL_UP_APPLY=true') {
+    $failures += "滚轮上滚没有让当前屏的框右移并重画桌面：$ui"
+}
+if ($ui -notmatch 'UI_WHEEL_RANGE_MOVED=true') {
+    $failures += "滚轮之后界面上的范围框没有跟着动：$ui"
+}
+if ($ui -notmatch 'UI_WHEEL_DOWN_X=true') {
+    $failures += "滚轮下滚没有让框左移：$ui"
+}
+if ($ui -notmatch 'UI_WHEEL_CTRL_Y=true') {
+    $failures += "Ctrl+滚轮上滚没有调整纵向位置：$ui"
+}
+if ($ui -notmatch 'UI_WHEEL_NEXT_NOAPPLY=true') {
+    $failures += "拖下一张的范围时不应重画当前桌面（applyNow 应为 false）：$ui"
+}
+if ($ui -notmatch 'UI_DRAG_MOVED=true') {
+    $failures += "拖动显示范围框没有改变偏移：$ui"
+}
+
+# --- 判据 13：Crop 弹窗、设置项与预览点击行为（1.17.0）-----------------------
+Write-Step '判据 13：Crop 弹窗比例/拖动/保存、预览点击设置'
+$crop = Get-Marker (Get-Dom '?page=playback&cropprobe=1') 'CROP_DIALOG_OPEN=[^<]*'
+Write-Host "  $crop"
+foreach ($needle in @(
+    'CROP_DIALOG_OPEN=true', 'CROP_RATIOS=2', 'CROP_DEFAULT=9:16', 'CROP_BOX=true',
+    'CROP_DRAG_MOVED=true', 'CROP_SWITCH_16=true', 'CROP_SWITCH_916=true',
+    'CROP_SAVE_CALLS=1', 'CROP_PATH_OK=true', 'CROP_MONITOR_OK=true',
+    'CROP_INTEGERS=true', 'CROP_IN_BOUNDS=true', 'CROP_CLOSED=true'
+)) {
+    if ($crop -notmatch [regex]::Escape($needle)) {
+        $failures += "Crop 探针缺少 $needle：$crop"
+    }
+}
+if ($crop -notmatch 'CROP_ASPECT_16=1\.77\d') {
+    $failures += "切到 16:9 时裁剪框比例不对：$crop"
+}
+if ($crop -notmatch 'CROP_ASPECT_916=0\.56\d') {
+    $failures += "切回 9:16 时裁剪框比例不对：$crop"
+}
+if ($crop -notmatch 'CROP_RATIO=0\.56\d') {
+    $failures += "保存时提交的矩形不是 9:16：$crop"
+}
+if ($crop -notmatch 'CROP_TOAST=已裁剪') {
+    $failures += "裁剪保存后没有把后端结果浮出来：$crop"
+}
+$previewCrop = Get-Marker (Get-Dom '?page=playback&previewcrop=1&previewcropprobe=1') 'PREVIEWCROP_DIALOG=[^<]*'
+Write-Host "  $previewCrop"
+foreach ($needle in @(
+    'PREVIEWCROP_DIALOG=true', 'PREVIEWCROP_PATH_OK=true', 'PREVIEWCROP_OPEN_CALLS=0',
+    'PREVIEWCROP_SWITCH_CALLS=0', 'PREVIEWCROP_CLOSED=true'
+)) {
+    if ($previewCrop -notmatch [regex]::Escape($needle)) {
+        $failures += "设置=裁剪时点下一张预览的探针缺少 $needle：$previewCrop"
+    }
+}
+$previewSetting = Get-Marker (Get-Dom '?page=settings&previewsettingprobe=1') 'PREVIEW_SETTING_FOUND=[^<]*'
+Write-Host "  $previewSetting"
+foreach ($needle in @(
+    'PREVIEW_SETTING_FOUND=true', 'PREVIEW_SETTING_INITIAL=view', 'PREVIEW_OPTIONS=2',
+    'PREVIEW_SETTING_AFTER=crop'
+)) {
+    if ($previewSetting -notmatch [regex]::Escape($needle)) {
+        $failures += "设置页「点击预览图」探针缺少 $needle：$previewSetting"
+    }
+}
+if ($previewSetting -notmatch 'PREVIEW_TOAST=已改为：点击预览图打开裁剪弹窗') {
+    $failures += "设置页改「点击预览图」后没有给出反馈：$previewSetting"
 }
 
 # 构建期那道闸（`frontend/api.ts` 的命令名 vs `generate_handler!`）也在这里跑一遍：
@@ -780,5 +888,5 @@ if ($failures.Count -gt 0) {
     $failures | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
     exit 1
 }
-Write-Host '排版自检通过（十一条判据全部成立）。' -ForegroundColor Green
+Write-Host '排版自检通过（十三条判据全部成立）。' -ForegroundColor Green
 Write-Host '注意：这只证明界面排版与接线，真机行为仍然要跑真程序 + 看日志。' -ForegroundColor DarkYellow

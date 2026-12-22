@@ -337,11 +337,10 @@ impl DesktopSink {
         let offset = self.offset_for(monitor_name, source);
 
         let record = source_record_path(&destination);
-        if offset.is_center()
-            && reuse_if_fresh(source, &destination).unwrap_or(false)
-            && record_matches(&record, source)
+        if reuse_if_fresh(source, &destination).unwrap_or(false)
+            && record_matches(&record, source, offset)
         {
-            log::debug!("{monitor_name} 的{what}命中已有产物（且确实是这张源图做的）");
+            log::debug!("{monitor_name} 的{what}命中已有产物（且确实是这张源图/这个取景做的）");
             return Ok(false);
         }
 
@@ -361,7 +360,7 @@ impl DesktopSink {
         )
         .map_err(|e| format!("准备{what}失败：{e}"))?;
         // 产物写好了才记来源：记录先写而产物失败的话，下次会误以为缓存有效。
-        write_source_record(&record, source);
+        write_source_record(&record, source, offset);
         log::info!(
             "{monitor_name} 的{what}已准备好（{} ms，源图 {}）",
             prepared.millis,
@@ -705,21 +704,40 @@ fn source_record_path(destination: &Path) -> PathBuf {
     destination.with_extension("src")
 }
 
-/// 记录里写的源图路径，是否与当前这张图是同一个。
+/// 记录里写的源图路径与取景偏移，是否与当前这次相同。
 ///
-/// Windows 路径大小写不敏感，因此比较前统一小写——否则"只改了大小的同一路径"
-/// 会被当成换了图，白白重新解码一次。
-fn record_matches(record: &Path, source: &Path) -> bool {
+/// Windows 路径大小写不敏感，因此比较前统一小写。
+/// 1.17.0 起记录里多了一行 `x,y`（取景偏移）：同一张图换了取景也必须重新生成，
+/// 否则单图缓存会把上一次偏移的产物当成这一份。旧记录没有第二行，按居中处理，
+/// 因此升级前留下的缓存照常可用（只要偏移仍是居中）。
+fn record_matches(record: &Path, source: &Path, offset: ImageOffset) -> bool {
     let Ok(text) = std::fs::read_to_string(record) else {
         return false;
     };
-    let recorded = text.trim().to_lowercase();
-    !recorded.is_empty() && recorded == source.display().to_string().trim().to_lowercase()
+    let mut lines = text.lines();
+    let recorded_path = lines.next().unwrap_or("").trim().to_lowercase();
+    let path_matches =
+        !recorded_path.is_empty() && recorded_path == source.display().to_string().trim().to_lowercase();
+    if !path_matches {
+        return false;
+    }
+    let recorded_offset = lines
+        .next()
+        .and_then(|line| {
+            let mut parts = line.split(',');
+            let x: f64 = parts.next()?.trim().parse().ok()?;
+            let y: f64 = parts.next()?.trim().parse().ok()?;
+            Some(ImageOffset::new(x, y))
+        })
+        .unwrap_or_default();
+    (recorded_offset.x - offset.x).abs() < 1e-6 && (recorded_offset.y - offset.y).abs() < 1e-6
 }
 
-/// 记下产物是从哪张源图做出来的。写不进去只是下次多做一次解码，不影响本次结果。
-fn write_source_record(record: &Path, source: &Path) {
-    if let Err(error) = std::fs::write(record, source.display().to_string()) {
+/// 记下产物是从哪张源图、按哪个取景偏移做出来的。
+/// 写不进去只是下次多做一次解码，不影响本次结果。
+fn write_source_record(record: &Path, source: &Path, offset: ImageOffset) {
+    let text = format!("{}\n{},{}", source.display(), offset.x, offset.y);
+    if let Err(error) = std::fs::write(record, text) {
         log::debug!("写入产物来源记录失败 {}：{error}", record.display());
     }
 }

@@ -60,6 +60,15 @@ pub enum PlaybackCommand {
     /// 按最新取景偏移重画某块屏的当前壁纸（拖动/滚轮预览框时用）。
     /// 不换图、不动倒计时与「已切换几次」，只是重新裁切同一张源图。
     RepositionCurrent { monitor_name: String },
+    /// 物理裁剪后的当前壁纸不再符合本屏筛选：把这张移出候选（位置接住旧预告），
+    /// 并把旧预告设上去（用户规则："不符合筛选比例就直接切换到下一张"）。
+    SkipCroppedCurrent { monitor_name: String, path: String },
+    /// 安静地把某张移出某块屏的候选（不换纸）：裁剪「下一张」后不符合筛选时用，
+    /// 当前壁纸保持不动，下一张自动补一张新的。
+    ForgetCandidateSilently { monitor_name: String, path: String },
+    /// 清掉编辑检测里盯 `path` 的基线（物理裁剪改过文件后调用，避免 1.5 秒后
+    /// 又把刚裁完的图当"外部编辑"再刷新/切换一次）。
+    ResetEditWatchers { path: String },
     /// 按新计划**局部**重建：计划没变的屏原地留用，只有真的变了的屏换纸。
     ///
     /// ## 为什么必须由调度线程来做（用户 2026-10 报的 bug）
@@ -455,6 +464,80 @@ impl PlaybackManager {
             .into_iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(monitor_name))
             .map(|(_, path)| path)
+    }
+
+    /// 某块屏当前显示的源图路径：优先读调度线程状态（更新及时），
+    /// 没有时退回 `shown`（NSFW/刚重建调度线程时）。
+    pub fn current_for(&self, monitor_name: &str) -> Option<String> {
+        self.screens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|state| state.monitor_name.eq_ignore_ascii_case(monitor_name))
+            .and_then(|state| state.current.clone())
+            .or_else(|| self.shown_for(monitor_name))
+    }
+
+    /// 某块屏预告的下一张（轮播未运行时为 None）。
+    pub fn next_for(&self, monitor_name: &str) -> Option<String> {
+        self.screens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|state| state.monitor_name.eq_ignore_ascii_case(monitor_name))
+            .and_then(|state| state.next.clone())
+    }
+
+    /// 某块屏是不是固定单图（不轮播）。
+    pub fn is_static_screen(&self, monitor_name: &str) -> bool {
+        self.plans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|plan| plan.monitor_name.eq_ignore_ascii_case(monitor_name))
+            .map(|plan| plan.is_static_image())
+            .unwrap_or(false)
+    }
+
+    /// 裁剪后：把这张从指定屏的序列里安静移除（不换纸）。
+    pub fn forget_candidate_silently(&self, monitor_name: &str, path: &str) -> Result<(), String> {
+        self.send(PlaybackCommand::ForgetCandidateSilently {
+            monitor_name: monitor_name.to_string(),
+            path: path.to_string(),
+        })
+    }
+
+    /// 裁剪后：当前壁纸不符合本屏筛选 → 移出候选并切到原预告的下一张。
+    pub fn skip_cropped_current(&self, monitor_name: &str, path: &str) -> Result<(), String> {
+        self.send(PlaybackCommand::SkipCroppedCurrent {
+            monitor_name: monitor_name.to_string(),
+            path: path.to_string(),
+        })
+    }
+
+    /// 裁剪写盘之后清掉编辑检测对这张图的旧基线。
+    pub fn reset_edit_watchers(&self, path: &str) -> Result<(), String> {
+        self.send(PlaybackCommand::ResetEditWatchers {
+            path: path.to_string(),
+        })
+    }
+
+    /// 只从某一块屏的外壳计划里移除这张图（按显示器名匹配）。
+    /// 返回移掉了几个候选（0/1）。
+    pub fn purge_path_from_plan_for(&self, monitor_name: &str, path: &str) -> usize {
+        let target = wwp_core::library::exclude::normalize(path);
+        let mut plans = self.plans.lock().unwrap_or_else(|e| e.into_inner());
+        let mut touched = 0;
+        for plan in plans.iter_mut() {
+            if !plan.monitor_name.eq_ignore_ascii_case(monitor_name) {
+                continue;
+            }
+            let before = plan.candidates.len();
+            plan.candidates
+                .retain(|entry| wwp_core::library::exclude::normalize(&entry.p) != target);
+            touched += before - plan.candidates.len();
+        }
+        touched
     }
 
     /// 让调度线程把某张图移出候选并立刻换下一张（「删除当前壁纸」的后半截）。
@@ -1666,7 +1749,28 @@ fn run_manager(
                     ControlOutcome::Applied => {}
                     other => log_outcomes(&[(monitor_name.clone(), other)]),
                 }
+                shared.watch.remove(&monitor_name);
                 *shared.screens.lock().unwrap_or_else(|e| e.into_inner()) = playback.states();
+            }
+            Some(PlaybackCommand::SkipCroppedCurrent { monitor_name, path }) => {
+                let outcome = playback.skip_cropped_current(&monitor_name, &path, &sink);
+                log_outcomes(&[(monitor_name.clone(), outcome)]);
+                shared.watch.remove(&monitor_name);
+                *shared.screens.lock().unwrap_or_else(|e| e.into_inner()) = playback.states();
+            }
+            Some(PlaybackCommand::ForgetCandidateSilently { monitor_name, path }) => {
+                let removed = playback.forget_candidate(&monitor_name, &path);
+                log::info!(
+                    "裁剪后从 {monitor_name} 的候选里移除 {path}：{}",
+                    if removed { "已移除" } else { "本来就不在候选里" }
+                );
+                *shared.screens.lock().unwrap_or_else(|e| e.into_inner()) = playback.states();
+            }
+            Some(PlaybackCommand::ResetEditWatchers { path }) => {
+                let target = wwp_core::library::exclude::normalize(&path);
+                shared
+                    .watch
+                    .retain(|_, stamp| wwp_core::library::exclude::normalize(&stamp.path) != target);
             }
             Some(PlaybackCommand::ForgetAndNext { monitor_name, path }) => {
                 // 先把"我们最后设上去的那张"从记忆里抹掉：它已经进了回收站，

@@ -121,6 +121,8 @@ export interface GeneralView {
   trashLimit: number;
   /** 左侧导航栏宽度（CSS 像素，120 ~ 320，默认 164）。 */
   sidebarWidth: number;
+  /** 点击播放页预览图（当前显示/下一张）时做什么：`view` 或 `crop`。 */
+  previewClickAction: string;
   /** 单击托盘图标做什么：`open-window` 或 `next-wallpaper`（后者双击打开主界面）。 */
   trayClickAction: string;
   // 后端的 [general] 里还有 interval_seconds / fit_mode / volume_percent /
@@ -404,6 +406,22 @@ export interface ImageOffset {
   y: number;
 }
 
+/** Crop 弹窗预览：data URL + 源图（摆正后）像素尺寸。 */
+export interface CropPreview {
+  dataUrl: string;
+  width: number;
+  height: number;
+}
+
+/** 物理裁剪的结果。action 说明后端对桌面/队列做了什么。 */
+export interface CropResult {
+  message: string;
+  path: string;
+  width: number;
+  height: number;
+  action: "refreshed" | "switched" | "removed-next" | "saved";
+}
+
 export interface PlaybackStatus {
   running: boolean;
   paused: boolean;
@@ -487,6 +505,8 @@ export interface SettingsPatch {
   trashLimit?: number;
   /** 左侧导航栏宽度（CSS 像素，120 ~ 320）。 */
   sidebarWidth?: number;
+  /** 点击预览图的行为：`view` | `crop`。 */
+  previewClickAction?: string;
   /** 单击托盘图标做什么：`open-window` | `next-wallpaper`。 */
   trayClickAction?: string;
   monitors?: Record<string, MonitorPatch>;
@@ -650,6 +670,29 @@ export const api = {
    * 轮播状态每秒轮询一次，但路径不变时不会重复调用这个命令。
    */
   wallpaperThumbnail: (path: string) => invoke<string>("wallpaper_thumbnail", { path }),
+  /** 取 Crop 弹窗的预览图（已按 EXIF 摆正，返回源图像素尺寸）。 */
+  wallpaperCropPreview: (path: string) =>
+    invoke<CropPreview>("wallpaper_crop_preview", { path }),
+  /**
+   * 物理裁剪图像（写回原路径原文件名，原图先备份进软件回收站）。
+   * 坐标是源图摆正后的像素坐标。
+   */
+  wallpaperCrop: (
+    path: string,
+    monitorName: string,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+  ) =>
+    invoke<CropResult>("wallpaper_crop", {
+      path,
+      monitorName,
+      x,
+      y,
+      width,
+      height,
+    }),
   /** 读某屏某图的取景偏移（没有记录时返回 0.5 / 0.5）。 */
   wallpaperOffsetGet: (monitorName: string, path: string) =>
     invoke<ImageOffset>("wallpaper_offset_get", { monitorName, path }),

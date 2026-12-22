@@ -12,6 +12,7 @@ import {
 } from "../api";
 import { Tooltip } from "./Tooltip";
 import { WallpaperShot } from "./WallpaperShot";
+import { CropDialog, type CropTarget } from "./CropDialog";
 // 全部悬浮提示的文字都在这里（用户要求能把它们集中改一处，见那个文件的说明）。
 import { TIPS } from "../tooltip-texts";
 
@@ -37,6 +38,18 @@ export function PlaybackPage({ settings, onSettingsChanged, notify }: Props) {
   const [status, setStatus] = React.useState<PlaybackStatus | null>(null);
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+  const [cropTarget, setCropTarget] = React.useState<CropTarget | null>(null);
+  // 每次物理裁剪成功后 +1：让各屏的缩略图/取景偏移重新取一次（同一路径内容变了）。
+  const [cropRevision, setCropRevision] = React.useState(0);
+
+  const openCropFor = React.useCallback((path: string, binding: BindingView) => {
+    if (!path) return;
+    setCropTarget({
+      monitorName: binding.monitorName,
+      path,
+      portraitScreen: binding.height > binding.width,
+    });
+  }, []);
 
   // 轮播状态靠轮询刷新：后端按节拍换纸，随时可能变化。
   // 1 秒一次足够让界面看起来是实时的，而事件推送在这里反而更复杂（要按屏去重）。
@@ -220,6 +233,9 @@ export function PlaybackPage({ settings, onSettingsChanged, notify }: Props) {
           playlists: settings.playlists,
           onPatch: applyPatch,
           notify,
+          cropRevision,
+          onOpenCrop: (path: string) => openCropFor(path, binding),
+          previewClickAction: settings.general.previewClickAction,
           onScreenPause: (paused: boolean) =>
             run(paused ? "暂停该屏" : "继续该屏", () =>
               api.playbackScreenPause(binding.monitorName, paused),
@@ -253,6 +269,25 @@ export function PlaybackPage({ settings, onSettingsChanged, notify }: Props) {
         }),
       ),
     ),
+    cropTarget
+      ? React.createElement(CropDialog, {
+          target: cropTarget,
+          onClose: () => setCropTarget(null),
+          onSaved: (result) => {
+            setCropTarget(null);
+            notify(result.message, "ok");
+            setCropRevision((value) => value + 1);
+            // 立刻刷新一次播放状态（不必等 1 秒轮询），让切换后的当前/下一张马上更新。
+            void api
+              .playbackStatus()
+              .then((next) => setStatus(next))
+              .catch((cause: unknown) => {
+                void api.logDebug(`裁剪后刷新播放状态失败：${String(cause)}`);
+              });
+          },
+          notify,
+        })
+      : null,
   );
 }
 
@@ -478,6 +513,9 @@ function ScreenCard({
   playlists,
   onPatch,
   notify,
+  cropRevision,
+  onOpenCrop,
+  previewClickAction,
   onScreenPause,
   onNextScreen,
   onPreviousScreen,
@@ -504,6 +542,12 @@ function ScreenCard({
   onPatch: (patch: SettingsPatch) => Promise<void>;
   /** 右上角浮层，用于"已复制路径"这类即时反馈。 */
   notify: (text: string, kind?: "ok" | "error") => void;
+  /** 物理裁剪成功后递增：让缩略图与偏移重新取。 */
+  cropRevision: number;
+  /** 打开裁剪弹窗（传这张图的路径）。 */
+  onOpenCrop: (path: string) => void;
+  /** 点击预览图时做什么：`view` 或 `crop`。 */
+  previewClickAction: string;
   /** 单独暂停/继续这块屏。 */
   onScreenPause: (paused: boolean) => Promise<void>;
   /** 单独把这块屏切到下一张（另一块屏不动）。 */
@@ -520,7 +564,7 @@ function ScreenCard({
   const [nsfwPath, setSafePath] = React.useState(saved?.nsfwWallpaper ?? "");
   const [singlePath, setSinglePath] = React.useState(saved?.singleImage ?? "");
   // 物理裁剪/恢复之后让预览缩略图与偏移重新取一次（同一路径内容变了）。
-  const [refreshKey] = React.useState(0);
+  const refreshKey = cropRevision;
 
   // 后端返回新设置后同步输入框，避免显示与磁盘上的值不一致。
   React.useEffect(() => {
@@ -579,16 +623,22 @@ function ScreenCard({
   };
 
   /**
-   * 用系统默认看图程序打开"当前显示"那一张（点缩略图本身）。
+   * 点击预览缩略图（「当前显示」或「下一张」）时做什么（1.17.0）。
    *
-   * 1.11.0 起这里是"打开看"，不再是复制路径：用户点一张缩略图想看的是**图**，
-   * 点路径那行才是"这张图在哪儿"（见 `revealImage`）。
-   * 成功不提示：看图程序就是反馈，再浮一句是多余的。
+   * 统一由设置里的 `previewClickAction` 决定：
+   * - `view`：用系统默认看图程序打开这张图；
+   * - `crop`：打开裁剪弹窗（与每屏 Crop 按钮同一个界面）。
+   *
+   * 1.17.0 之前「下一张」缩略图是"切到这一张"；用户要求改成与「当前显示」
+   * 一致，切下一张仍有每屏 Next 按钮与全局「下一张」。
    */
-  const openCurrent = async () => {
-    const path = screenState?.current ?? "";
+  const previewClick = async (path: string) => {
     if (!path) {
       notify("这块屏还没有显示任何图片，没有图可打开", "error");
+      return;
+    }
+    if (previewClickAction === "crop") {
+      onOpenCrop(path);
       return;
     }
     try {
@@ -849,6 +899,18 @@ function ScreenCard({
           ? React.createElement(
               "button",
               {
+                className: "wwp-btn wwp-btn-quiet",
+                disabled: busy || !currentPath,
+                title: currentPath ? TIPS.screenCrop : TIPS.screenCropDisabled,
+                onClick: () => onOpenCrop(currentPath),
+              },
+              "Crop",
+            )
+          : null,
+        showScreenButtons
+          ? React.createElement(
+              "button",
+              {
                 className: "wwp-btn wwp-btn-quiet wwp-btn-danger",
                 // 还没有显示过任何图片时没有可删的东西，用禁用表达（而不是隐藏：
                 // 位置跳一下比灰一下更让人困惑）。
@@ -856,8 +918,8 @@ function ScreenCard({
                 title: currentPath ? TIPS.deleteWallpaper : TIPS.deleteWallpaperDisabled,
                 onClick: () => void onDeleteCurrent(),
               },
-              // 用户 2026-12 要求："删除当前壁纸"文字太长，改成"删除在播"。
-              "删除在播",
+              // 用户 2026-12 要求每屏按钮统一英文，2026-12-22 改为 Delete / Stop / Start。
+              "Delete",
             )
           : null,
         showScreenButtons
@@ -869,7 +931,7 @@ function ScreenCard({
                 title: screenPaused ? TIPS.screenPauseResume : TIPS.screenPausePause,
                 onClick: () => void onScreenPause(!screenPaused),
               },
-              screenPaused ? "继续" : "暂停",
+              screenPaused ? "Start" : "Stop",
             )
           : null,
       ),
@@ -903,9 +965,8 @@ function ScreenCard({
         interactive: !nsfw,
         refreshKey,
         notify,
-        // 点缩略图 = 用系统默认看图程序打开这张图（用户 2026-10 时这里是复制
-        // 路径，1.11.0 改成"打开看"）。
-        onOpen: currentPath ? () => void openCurrent() : undefined,
+        // 点缩略图 = 按设置用系统看图程序打开，或打开裁剪弹窗（1.17.0）。
+        onOpen: currentPath ? () => void previewClick(currentPath) : undefined,
         // 点下面那行路径 = 打开它所在的文件夹并选中它（不再复制路径）。
         onReveal: currentPath ? () => void revealImage(currentPath) : undefined,
         // 右键那行路径 = 复制文件名（不含扩展名）。
@@ -927,13 +988,9 @@ function ScreenCard({
         interactive: !nsfw,
         refreshKey,
         notify,
-        // 点缩略图 = 立刻把**这块屏**切到这一张（用户 2026-10 的要求）。
-        // 只有真有下一张时才给回调；固定单图/NSFW 模式/轮播没跑/筛完没图时
-        // 这一格显示的是占位说明，给了回调也切不动。
-        onOpen:
-          nextPath && !fixed && !nsfw && running && !noCandidates
-            ? () => void onNextScreen()
-            : undefined,
+        // 点缩略图 = 与「当前显示」一致：按设置查看或裁剪（1.17.0 用户要求，
+        // 不再负责切换壁纸；切换由每屏 Next 按钮/全局下一张负责）。
+        onOpen: nextPath ? () => void previewClick(nextPath) : undefined,
         // 点下面那行路径 = 只打开它所在的文件夹并选中它，**不切换壁纸**
         // （1.11.0 的要求：这一行以前是切换壁纸，与缩略图重复了）。
         onReveal: nextPath ? () => void revealImage(nextPath) : undefined,

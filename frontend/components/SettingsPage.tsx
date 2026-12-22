@@ -17,6 +17,12 @@ const TRAY_CLICK_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "next-wallpaper", label: "换一张壁纸" },
 ];
 
+/** 点击预览图（当前显示/下一张）可以做的事。值与后端 PreviewClickAction 一致。 */
+const PREVIEW_CLICK_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "view", label: "查看（系统默认看图程序）" },
+  { value: "crop", label: "裁剪（16:9 / 9:16）" },
+];
+
 interface Props {
   settings: SettingsInfo;
   onSettingsChanged: (next: SettingsInfo) => void;
@@ -239,6 +245,36 @@ export function SettingsPage({ settings, onSettingsChanged, notify }: Props) {
               ),
             });
           }),
+    ),
+
+    // 播放页：点击预览图的行为（用户 1.17.0 的要求）。
+    React.createElement(
+      "div",
+      { className: "wwp-card" },
+      React.createElement("h2", { className: "wwp-h2" }, "播放页"),
+      React.createElement(Field, {
+        label: "点击预览图",
+        tip: TIPS.previewClick,
+        children: React.createElement(
+          "select",
+          {
+            className: "wwp-input wwp-input-sm",
+            value: general.previewClickAction,
+            disabled: busy,
+            "aria-label": "点击预览图时的行为",
+            onChange: (e: React.ChangeEvent<HTMLSelectElement>) =>
+              void apply(
+                { previewClickAction: e.target.value },
+                e.target.value === "crop"
+                  ? "已改为：点击预览图打开裁剪弹窗"
+                  : "已改为：点击预览图用系统看图程序打开",
+              ),
+          },
+          PREVIEW_CLICK_OPTIONS.map((o) =>
+            React.createElement("option", { key: o.value, value: o.value }, o.label),
+          ),
+        ),
+      }),
     ),
 
     // 启动与窗口

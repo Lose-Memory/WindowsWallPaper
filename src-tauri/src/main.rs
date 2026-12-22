@@ -376,6 +376,8 @@ fn main() {
             commands::library_entries,
             commands::window_metrics,
             commands::wallpaper_thumbnail,
+            commands::wallpaper_crop_preview,
+            commands::wallpaper_crop,
             commands::wallpaper_offset_get,
             commands::wallpaper_offset_set,
             commands::settings_update,

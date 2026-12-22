@@ -363,7 +363,11 @@ export function WallpaperShot({
       contentHeight: geometry.content.height,
     };
     setDragging(true);
-    event.currentTarget.setPointerCapture(event.pointerId);
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // 合成事件（排版自检）没有活跃指针，捕获会抛 NotFoundError；不影响拖动逻辑。
+    }
   };
   const onRangePointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current;
@@ -387,8 +391,12 @@ export function WallpaperShot({
     if (!drag || drag.pointerId !== event.pointerId) return;
     dragRef.current = null;
     setDragging(false);
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
+    try {
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // 同上：合成事件不需要释放捕获。
     }
   };
 

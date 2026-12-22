@@ -1140,10 +1140,7 @@ impl Playback {
         let mut touched = Vec::new();
         for screen in &self.screens {
             if screen.forget_candidate(path) {
-                log::info!(
-                    "{}：已把 {path} 移出候选（它已被删掉）",
-                    screen.plan.monitor_name
-                );
+                log::info!("{}：已把 {path} 移出候选", screen.plan.monitor_name);
                 touched.push(screen.plan.monitor_name.clone());
             }
         }
@@ -1159,7 +1156,7 @@ impl Playback {
             Some(screen) => {
                 let removed = screen.forget_candidate(path);
                 if removed {
-                    log::info!("{}：已把 {path} 移出候选（它已被删掉）", screen.plan.monitor_name);
+                    log::info!("{}：已把 {path} 移出候选", screen.plan.monitor_name);
                 }
                 removed
             }
@@ -1227,9 +1224,54 @@ impl Playback {
             return ControlOutcome::UnknownScreen;
         };
         if screen.plan.is_static_image() {
-            return ControlOutcome::FixedImage;
+            // 固定单图同样支持取景调整/物理裁剪后立刻刷新：重新应用同一张源图，
+            // 但不计入「已切换几次」、也不动倒计时（它本来就不轮播）。
+            let Some(source) = screen.plan.single_image.clone() else {
+                return ControlOutcome::NoCandidates;
+            };
+            return match sink.apply_single(monitor_name, &source, screen.plan.fit) {
+                Ok(millis) => {
+                    let mut state = screen.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.last_change_millis = millis;
+                    state.last_error = None;
+                    log::info!(
+                        "{} 固定单图已按新取景重画（{} ms）：{}",
+                        monitor_name,
+                        millis,
+                        source.display()
+                    );
+                    ControlOutcome::Applied
+                }
+                Err(error) => {
+                    let mut state = screen.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.last_error = Some(error.clone());
+                    ControlOutcome::Failed(error)
+                }
+            };
         }
         advance(screen, sink, Direction::Refresh, None)
+    }
+
+    /// 裁剪后的当前壁纸不再符合本屏长宽比筛选时走这里（用户 1.17.0 的规则：
+    /// "直接切换到下一张"）：先把这张移出候选（位置原地接住旧预告），
+    /// 再把旧预告设上去——与「删除当前壁纸」走同一条 `forget` + `Current` 路径，
+    /// 只是这里不删文件、只因为筛选不匹配而跳过它。
+    pub fn skip_cropped_current(
+        &self,
+        monitor_name: &str,
+        path: &str,
+        sink: &Arc<dyn WallpaperSink>,
+    ) -> ControlOutcome {
+        let Some(screen) = self.find(monitor_name) else {
+            return ControlOutcome::UnknownScreen;
+        };
+        if screen.plan.is_static_image() {
+            return ControlOutcome::FixedImage;
+        }
+        screen.forget_candidate(path);
+        let outcome = advance(screen, sink, Direction::Current, None);
+        screen.reset_due(Instant::now());
+        outcome
     }
 
     /// **用户编辑了正在播放的那张图**（文件变了、探测到新尺寸）之后走这里：
@@ -1650,11 +1692,43 @@ mod tests {
             after.next_in_seconds
         );
 
-        // 固定单图的屏不经过选择器：不重画（偏移由外壳保存，下次加载生效）。
+        // 固定单图的屏同样能按新取景/裁剪后的文件重画，且不计入切换次数。
         let static_playback = Playback::new(vec![static_plan("fixed", "C:/pics/single.png")]);
         assert_eq!(
             static_playback.reposition_current("fixed", &sink_trait),
-            ControlOutcome::FixedImage
+            ControlOutcome::Applied
+        );
+        assert_eq!(
+            state_of(&static_playback, "fixed").changes,
+            0,
+            "重画固定单图不该算切换"
+        );
+    }
+
+    #[test]
+    fn skip_cropped_current_drops_the_image_and_shows_the_previewed_next() {
+        let (sink, sink_trait) = RecordingSink::new();
+        let playback = Playback::new(vec![plan("screen-a", 3600, 4)]);
+        assert_eq!(playback.next_on("screen-a", &sink_trait), ControlOutcome::Applied);
+        let before = state_of(&playback, "screen-a");
+        let current = before.current.clone().unwrap();
+        let previewed_next = before.next.clone().unwrap();
+
+        let outcome = playback.skip_cropped_current("screen-a", &current, &sink_trait);
+        assert_eq!(outcome, ControlOutcome::Applied);
+        let after = state_of(&playback, "screen-a");
+        assert_eq!(
+            after.current.as_deref(),
+            Some(previewed_next.as_str()),
+            "切到的必须正是原来预告的那张"
+        );
+        assert_eq!(after.changes, before.changes + 1);
+        assert!(
+            !playback
+                .states()
+                .iter()
+                .any(|state| state.next.as_deref() == Some(current.as_str())),
+            "被跳过的那张不该再出现在序列里"
         );
     }
 

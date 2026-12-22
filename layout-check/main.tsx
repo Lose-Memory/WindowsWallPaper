@@ -104,6 +104,9 @@ const settingsInfo = {
     cleanupExpanded: true,
     // 回收站数量上限（0 = 不限制）。真机上由用户在回收站页设置。
     trashLimit: 0,
+    // 1.17.0：左侧栏宽度与点击预览图的行为。
+    sidebarWidth: 164,
+    previewClickAction: "view",
   },
   monitors: {
     "\\\\.\\DISPLAY1": {
@@ -363,6 +366,28 @@ const revealFileCalls: string[] = [];
 const openFileCalls: string[] = [];
 
 /**
+ * `wallpaper_offset_set` 的调用记录（1.17.0 的预览框拖动/滚轮探针读它）。
+ * 每条记下显示器、路径、偏移与 `applyNow`（当前格为真、下一张为假）。
+ */
+const offsetSetCalls: Array<{
+  monitorName: string;
+  path: string;
+  offsetX: number;
+  offsetY: number;
+  applyNow: boolean;
+}> = [];
+
+/** `wallpaper_crop` 的调用记录（1.17.0 的 Crop 弹窗探针读它）。 */
+const cropCalls: Array<{
+  path: string;
+  monitorName: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}> = [];
+
+/**
  * `trash_open_item` 被调用过几次、每次是哪一条（`?trashprobe=1` 读它）。
  *
  * 用户 2026-10 的要求："点击回收站的预览图像能够直接打开该图像"。
@@ -498,6 +523,12 @@ window.__TAURI_INTERNALS__ = {
       if (typeof patch.trashLimit === "number") {
         settingsInfo.general.trashLimit = patch.trashLimit;
       }
+      if (typeof patch.previewClickAction === "string") {
+        settingsInfo.general.previewClickAction = patch.previewClickAction;
+      }
+      if (typeof patch.sidebarWidth === "number") {
+        settingsInfo.general.sidebarWidth = patch.sidebarWidth;
+      }
       // ⚠️ **必须回一个新对象**（真后端每次都是从内存里的设置现拼一份）。
       // 回同一个引用的话，`setSettings(同一个对象)` 会让 React 认为状态没变、
       // 直接跳过重渲染——界面上那次切换就"看着没生效"，而其实已经写回设置了。
@@ -592,6 +623,45 @@ window.__TAURI_INTERNALS__ = {
         status: playbackStatus,
       };
     }
+    // 1.17.0：取景偏移读取/保存（预览框拖动/滚轮的接线）。
+    if (cmd === "wallpaper_offset_get") {
+      return { x: 0.5, y: 0.5 };
+    }
+    if (cmd === "wallpaper_offset_set") {
+      const offsetX = Number(args?.offsetX ?? 0.5);
+      const offsetY = Number(args?.offsetY ?? 0.5);
+      offsetSetCalls.push({
+        monitorName: String(args?.monitorName ?? ""),
+        path: String(args?.path ?? ""),
+        offsetX,
+        offsetY,
+        applyNow: Boolean(args?.applyNow),
+      });
+      return { x: offsetX, y: offsetY };
+    }
+    // 1.17.0：Crop 弹窗预览/保存。
+    if (cmd === "wallpaper_crop_preview") {
+      const path = String(args?.path ?? "");
+      return { dataUrl: fakeThumb(path, 600, 800), width: 600, height: 800 };
+    }
+    if (cmd === "wallpaper_crop") {
+      const record = {
+        path: String(args?.path ?? ""),
+        monitorName: String(args?.monitorName ?? ""),
+        x: Number(args?.x ?? 0),
+        y: Number(args?.y ?? 0),
+        width: Number(args?.width ?? 0),
+        height: Number(args?.height ?? 0),
+      };
+      cropCalls.push(record);
+      return {
+        message: "已裁剪并更新当前壁纸（原图已备份到软件回收站）",
+        path: record.path,
+        width: record.width,
+        height: record.height,
+        action: "refreshed",
+      };
+    }
     if (!(cmd in fake)) {
       // 没被打桩的命令：回一个空对象，界面不会因此崩。
       return null;
@@ -656,6 +726,11 @@ if (params.get("cleanupfolded") === "1") {
   settingsInfo.general.cleanupExpanded = false;
 }
 
+// `?previewcrop=1`：设置里把"点击预览图"改成裁剪（验证下一张缩略图也走裁剪弹窗）。
+if (params.get("previewcrop") === "1") {
+  settingsInfo.general.previewClickAction = "crop";
+}
+
 // `?toastprobe=1`：让两个"右上角提示"**同时**出现，而且都取最坏情况
 // （一条很长的复制提示 + 一张正在扫描的进度卡），用来量它们和「重新加载」的
 // 位置关系（判据 8）。必须在**渲染之前**改假数据：扫描状态是首帧就去取的。
@@ -703,6 +778,10 @@ const clickNav = () => {
   if (params.get("nsfwprobe") === "1") window.setTimeout(nsfwClickProbe, 900);
   if (params.get("overflowprobe") === "1") window.setTimeout(overflowProbe, 700);
   if (params.get("pathtest") === "1") window.setTimeout(pathTest, 400);
+  if (params.get("uiprobe") === "1") window.setTimeout(uiProbe, 1100);
+  if (params.get("cropprobe") === "1") window.setTimeout(cropProbe, 900);
+  if (params.get("previewsettingprobe") === "1") window.setTimeout(previewSettingProbe, 700);
+  if (params.get("previewcropprobe") === "1") window.setTimeout(previewCropClickProbe, 900);
 };
 clickNav();
 
@@ -1375,8 +1454,9 @@ function diagProbe() {
  * 这里证明不了。
  */
 function deleteTest() {
+  // 1.17.0 起每屏按钮统一英文：删除按钮文字改为 Delete。
   const button = Array.from(document.querySelectorAll<HTMLButtonElement>(".wwp-btn")).find(
-    (b) => b.textContent === "删除在播",
+    (b) => b.textContent === "Delete",
   );
   button?.click();
   window.setTimeout(() => {
@@ -1394,19 +1474,9 @@ function deleteTest() {
 /**
  * `?nextprobe=1`：点第一块屏「下一张」那张预览格，读接线结果。
  *
- * 验的是**这一条**（用户 2026-10 的要求："当我点击展示的下一张的壁纸时，
- * 能够直接将对应屏幕的壁纸切换到下一张，另一个屏幕不要动"；1.11.0 又加了
- * 一句"点下面的路径只打开所在文件夹、不切换壁纸"）：
- *
- * - 那一格真的可点（`NEXT_OPENABLE`）；
- * - 点缩略图调用的是 `playback_next_screen`，并且**只带这一块屏的显示器名**
- *   （`NEXT_CALLS` 只有一条、`NEXT_ONLY_FIRST=true`）；
- * - 点下面那行路径**不切换壁纸**，只调 `reveal_file`（`NEXT_REVEAL_OK=true`
- *   且 `NEXT_CALLS` 仍只有一条）；
- * - 提示语说清了"另一块屏不动"。
- *
- * 后端真的换了哪张纸由 `cargo test`（`next_on` 只碰一块屏）与真机验收，
- * 这里证明不了。
+ * 1.17.0 起「下一张」缩略图与「当前显示」一致：按设置里的行为走——
+ * 默认是"查看"（调 `open_file`），不再自己切换壁纸；点下面那行路径仍然
+ * 只定位文件、不切换壁纸。
  */
 /**
  * 一格的标签（`当前显示` / `下一张`）。
@@ -1440,13 +1510,10 @@ function nextTest() {
     firstCard?.querySelector<HTMLElement>(".wwp-shot-grid")?.dataset.monitor ?? "-";
   const firstState = playbackStatus.screens.find((s) => s.monitorName === firstMonitor);
   const expectedNext = firstState?.next ?? "-";
-  // 顺序有讲究：先点那行路径（打开文件夹），再点缩略图（切纸）。
-  // 提示条只有一个，后浮出来的那句会把前一句顶掉——把切纸放在最后，
-  // 读到的才是"点了下一张给了什么反馈"这句。
-  //
-  // 基线必须取在**两次点击之前**：`nextScreenCalls` 是整场累加的，
-  // 取在两次点击之间就成了一句恒假的话（一边是 1、一边是 0）。
-  const callsAtStart = nextScreenCalls.length;
+  // 顺序：先点那行路径（打开文件夹），再点缩略图（默认设置下用系统看图程序打开）。
+  const openAtStart = openFileCalls.length;
+  const nextCallsAtStart = nextScreenCalls.length;
+  const revealAtStart = revealFileCalls.length;
   first?.querySelector<HTMLElement>(".wwp-shot-path")
     ?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
   window.setTimeout(() => {
@@ -1460,11 +1527,11 @@ function nextTest() {
       line.textContent =
         `NEXT_SHOTS=${shots.length} NEXT_CELLS=${nextShots.length} ` +
         `NEXT_OPENABLE=${openable.length} ` +
-        `NEXT_CALLS=${nextScreenCalls.length} NEXT_FIRST=${nextScreenCalls[0] ?? "-"} ` +
-        `NEXT_MONITOR=${firstMonitor} ` +
-        `NEXT_ONLY_FIRST=${nextScreenCalls.length === 1 && nextScreenCalls[0] === firstMonitor} ` +
-        `NEXT_REVEAL_OK=${revealFileCalls.length === 1 && revealFileCalls[0] === expectedNext} ` +
-        `NEXT_REVEAL_NO_SWITCH=${nextScreenCalls.length === callsAtStart + 1} ` +
+        `NEXT_OPEN_CALLS=${openFileCalls.length - openAtStart} ` +
+        `NEXT_OPEN_OK=${openFileCalls.length - openAtStart === 1 && openFileCalls[openFileCalls.length - 1] === expectedNext} ` +
+        `NEXT_SWITCH_CALLS=${nextScreenCalls.length - nextCallsAtStart} ` +
+        `NEXT_REVEAL_OK=${revealFileCalls.length - revealAtStart === 1 && revealFileCalls[revealFileCalls.length - 1] === expectedNext} ` +
+        `NEXT_REVEAL_NO_SWITCH=${nextScreenCalls.length === nextCallsAtStart} ` +
         `NEXT_REVEAL_TOAST=${revealToast} NEXT_TOAST=${toast}`;
       document.body.appendChild(line);
     }, 400);
@@ -1490,6 +1557,10 @@ function screenButtonsTest() {
   const allButtons = Array.from(document.querySelectorAll<HTMLElement>(".wwp-screen-actions button"));
   const perScreenPrev = allButtons.filter((b) => (b.textContent ?? "").trim() === "Last");
   const perScreenNext = allButtons.filter((b) => (b.textContent ?? "").trim() === "Next");
+  const perScreenCrop = allButtons.filter((b) => (b.textContent ?? "").trim() === "Crop");
+  const perScreenDelete = allButtons.filter((b) => (b.textContent ?? "").trim() === "Delete");
+  const perScreenStop = allButtons.filter((b) => (b.textContent ?? "").trim() === "Stop");
+  const perScreenStart = allButtons.filter((b) => (b.textContent ?? "").trim() === "Start");
   const controlButtons = Array.from(document.querySelectorAll<HTMLElement>(".wwp-control-row button"));
   const globalPrev = controlButtons.some((b) => (b.textContent ?? "").includes("上一张"));
   const globalNext = controlButtons.some((b) => (b.textContent ?? "").includes("下一张"));
@@ -1497,6 +1568,11 @@ function screenButtonsTest() {
   const firstCard = perScreenPrev[0]?.closest<HTMLElement>(".wwp-card") ?? null;
   const firstMonitor =
     firstCard?.querySelector<HTMLElement>(".wwp-shot-grid")?.dataset.monitor ?? "-";
+  const firstOrder = Array.from(
+    firstCard?.querySelectorAll<HTMLElement>(".wwp-screen-actions button") ?? [],
+  )
+    .map((b) => (b.textContent ?? "").trim())
+    .join(",");
   const callsAtStart = { next: nextScreenCalls.length, prev: prevScreenCalls.length };
 
   // 先点上一张，再点下一张：两个命令名都要验到，且都只带这一块屏。
@@ -1508,6 +1584,9 @@ function screenButtonsTest() {
       line.id = "screenprobe";
       line.textContent =
         `PSCREEN_PREV_BUTTONS=${perScreenPrev.length} PSCREEN_NEXT_BUTTONS=${perScreenNext.length} ` +
+        `PSCREEN_CROP_BUTTONS=${perScreenCrop.length} PSCREEN_DELETE_BUTTONS=${perScreenDelete.length} ` +
+        `PSCREEN_STOP_BUTTONS=${perScreenStop.length} PSCREEN_START_BUTTONS=${perScreenStart.length} ` +
+        `PSCREEN_FIRST_ORDER=${firstOrder} ` +
         `PSCREEN_GLOBAL_PREV=${globalPrev} PSCREEN_GLOBAL_NEXT=${globalNext} ` +
         `PSCREEN_MONITOR=${firstMonitor} ` +
         `PSCREEN_PREV_CALL=${prevScreenCalls.length === callsAtStart.prev + 1 && prevScreenCalls[0] === firstMonitor} ` +
@@ -1734,3 +1813,299 @@ function measure() {
   }, 300);
 }
 
+
+/**
+ * `?uiprobe=1`：1.17.0 的侧栏宽度/品牌、预览范围框、滚轮与拖动。
+ */
+function uiProbe() {
+  const sidebar = document.querySelector<HTMLElement>(".wwp-sidebar");
+  const sidebarWidth = sidebar ? Math.round(sidebar.getBoundingClientRect().width) : -1;
+  const brand = document.querySelector<HTMLElement>(".wwp-brand-name");
+  const resizer = document.querySelector<HTMLElement>(".wwp-sidebar-resizer");
+  const ranges = Array.from(document.querySelectorAll<HTMLElement>(".wwp-shot-range"));
+  const movable = ranges.filter((range) => range.classList.contains("wwp-shot-range-movable"));
+  const rangeInside =
+    ranges.length > 0 &&
+    ranges.every((range) => {
+      const frame = range.closest<HTMLElement>(".wwp-shot-frame");
+      if (!frame) return false;
+      const a = range.getBoundingClientRect();
+      const b = frame.getBoundingClientRect();
+      return (
+        a.width > 1 &&
+        a.height > 1 &&
+        a.left >= b.left - 1 &&
+        a.top >= b.top - 1 &&
+        a.right <= b.right + 1 &&
+        a.bottom <= b.bottom + 1
+      );
+    });
+  const shots = Array.from(document.querySelectorAll<HTMLElement>(".wwp-shot"));
+  const currents = shots.filter((shot) => shotLabel(shot) === "当前显示");
+  // 假数据里第一块屏（竖屏）用的列表是 center 填充（不可移动），第二块屏是 fill。
+  // 可拖/滚轮的那一格要挑「框带 movable 类」的，不能假设第一块屏就是 fill。
+  const movableCurrent = currents.find((shot) => shot.querySelector(".wwp-shot-range-movable"));
+  const movableGrid = movableCurrent?.closest<HTMLElement>(".wwp-shot-grid") ?? null;
+  const movableNext = Array.from(movableGrid?.querySelectorAll<HTMLElement>(".wwp-shot") ?? []).find(
+    (shot) => shotLabel(shot) === "下一张",
+  );
+  const currentFrame = movableCurrent?.querySelector<HTMLElement>(".wwp-shot-frame") ?? null;
+  const nextFrame = movableNext?.querySelector<HTMLElement>(".wwp-shot-frame") ?? null;
+  const currentRange = movableCurrent?.querySelector<HTMLElement>(".wwp-shot-range") ?? null;
+  const base = offsetSetCalls.length;
+  const beforeTop = currentRange?.getBoundingClientRect().top ?? 0;
+
+  const wheel = (element: HTMLElement | null, init: WheelEventInit) => {
+    element?.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, ...init }));
+  };
+
+  wheel(currentFrame, { deltaY: -100 });
+  window.setTimeout(() => {
+    const callUp = offsetSetCalls[base];
+    wheel(currentFrame, { deltaY: 100 });
+    window.setTimeout(() => {
+      const callDown = offsetSetCalls[base + 1];
+      wheel(currentFrame, { deltaY: -100, ctrlKey: true });
+      window.setTimeout(() => {
+        const callCtrl = offsetSetCalls[base + 2];
+        const afterCtrlTop = currentRange?.getBoundingClientRect().top ?? 0;
+        wheel(nextFrame, { deltaY: -100 });
+        window.setTimeout(() => {
+          const callNext = offsetSetCalls[base + 3];
+          // 拖「当前显示」的范围框：横屏那张图只有纵向余量，所以拖斜线看 offsetY 增大。
+          const rect = currentRange?.getBoundingClientRect();
+          if (currentRange && rect) {
+            const cx = rect.left + rect.width / 2;
+            const cy = rect.top + rect.height / 2;
+            currentRange.dispatchEvent(
+              new PointerEvent("pointerdown", {
+                bubbles: true,
+                cancelable: true,
+                button: 0,
+                pointerId: 7,
+                clientX: cx,
+                clientY: cy,
+              }),
+            );
+            currentRange.dispatchEvent(
+              new PointerEvent("pointermove", {
+                bubbles: true,
+                cancelable: true,
+                button: 0,
+                pointerId: 7,
+                clientX: cx + 24,
+                clientY: cy + 30,
+              }),
+            );
+            currentRange.dispatchEvent(
+              new PointerEvent("pointerup", {
+                bubbles: true,
+                cancelable: true,
+                button: 0,
+                pointerId: 7,
+                clientX: cx + 24,
+                clientY: cy + 30,
+              }),
+            );
+          }
+          window.setTimeout(() => {
+            const callDrag = offsetSetCalls[offsetSetCalls.length - 1];
+            const line = document.createElement("pre");
+            line.id = "uiprobe";
+            line.textContent =
+              `UI_SIDEBAR_W=${sidebarWidth} UI_BRAND=${brand?.textContent ?? "-"} ` +
+              `UI_BRAND_TITLE=${brand?.getAttribute("title") ?? "-"} UI_RESIZER=${resizer !== null} ` +
+              `UI_RANGES=${ranges.length} UI_RANGES_MOVABLE=${movable.length} UI_RANGE_INSIDE=${rangeInside} ` +
+              `UI_WHEEL_UP_X=${(callUp?.offsetX ?? 0) > 0.5} ` +
+              `UI_WHEEL_UP_APPLY=${callUp?.applyNow === true} ` +
+              `UI_WHEEL_RANGE_MOVED=${afterCtrlTop > beforeTop + 1} ` +
+              `UI_WHEEL_DOWN_X=${Boolean(callDown && callUp && callDown.offsetX < callUp.offsetX)} ` +
+              `UI_WHEEL_CTRL_Y=${(callCtrl?.offsetY ?? 0) > 0.5} ` +
+              `UI_WHEEL_NEXT_NOAPPLY=${callNext?.applyNow === false} ` +
+              `UI_DRAG_MOVED=${Boolean(
+                callDrag && callCtrl && callDrag.offsetY > callCtrl.offsetY + 0.01,
+              )}`;
+            document.body.appendChild(line);
+          }, 200);
+        }, 180);
+      }, 180);
+    }, 180);
+  }, 180);
+}
+
+/**
+ * `?cropprobe=1`：Crop 按钮 → 裁剪弹窗（默认比例、切换、拖动、保存接线）。
+ */
+function cropProbe() {
+  const actions = document.querySelector<HTMLElement>(".wwp-screen-actions");
+  const firstCard = actions?.closest<HTMLElement>(".wwp-card") ?? null;
+  const firstMonitor =
+    firstCard?.querySelector<HTMLElement>(".wwp-shot-grid")?.dataset.monitor ?? "-";
+  const expectedPath =
+    playbackStatus.screens.find((screen) => screen.monitorName === firstMonitor)?.current ??
+    playbackStatus.screens[0]?.current ??
+    "-";
+  const cropButton = Array.from(actions?.querySelectorAll<HTMLButtonElement>("button") ?? []).find(
+    (button) => (button.textContent ?? "").trim() === "Crop",
+  );
+  cropButton?.click();
+  window.setTimeout(() => {
+    const dialog = document.querySelector<HTMLElement>(".wwp-crop-dialog");
+    const ratioButtons = Array.from(
+      dialog?.querySelectorAll<HTMLButtonElement>(".wwp-crop-ratios button") ?? [],
+    );
+    const activeRatio = () =>
+      ratioButtons
+        .find((button) => button.classList.contains("wwp-btn-primary"))
+        ?.textContent?.trim() ?? "-";
+    const defaultRatio = activeRatio();
+    const box = document.querySelector<HTMLElement>(".wwp-crop-box");
+    const before = box?.getBoundingClientRect();
+    if (box && before) {
+      const cx = before.left + before.width / 2;
+      const cy = before.top + before.height / 2;
+      box.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          pointerId: 3,
+          clientX: cx,
+          clientY: cy,
+        }),
+      );
+      window.dispatchEvent(
+        new PointerEvent("pointermove", {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          pointerId: 3,
+          clientX: cx + 22,
+          clientY: cy + 8,
+        }),
+      );
+      window.dispatchEvent(
+        new PointerEvent("pointerup", {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          pointerId: 3,
+          clientX: cx + 22,
+          clientY: cy + 8,
+        }),
+      );
+    }
+    window.setTimeout(() => {
+      const after = box?.getBoundingClientRect();
+      const dragMoved = Boolean(before && after && Math.abs(after.left - before.left) > 2);
+      ratioButtons.find((button) => button.textContent?.trim() === "16:9")?.click();
+      window.setTimeout(() => {
+        const ratio16 = activeRatio() === "16:9";
+        const rect16 = document.querySelector<HTMLElement>(".wwp-crop-box")?.getBoundingClientRect();
+        const aspect16 = rect16 && rect16.height > 0 ? rect16.width / rect16.height : 0;
+        ratioButtons.find((button) => button.textContent?.trim() === "9:16")?.click();
+        window.setTimeout(() => {
+          const ratio916 = activeRatio() === "9:16";
+          const rect916 = document
+            .querySelector<HTMLElement>(".wwp-crop-box")
+            ?.getBoundingClientRect();
+          const aspect916 = rect916 && rect916.height > 0 ? rect916.width / rect916.height : 0;
+          const save = Array.from(dialog?.querySelectorAll<HTMLButtonElement>("button") ?? []).find(
+            (button) => (button.textContent ?? "").trim() === "保存并退出",
+          );
+          save?.click();
+          window.setTimeout(() => {
+            const call = cropCalls[cropCalls.length - 1];
+            const toast = document.querySelector(".wwp-toast")?.textContent ?? "（没有提示）";
+            const closed = document.querySelector(".wwp-crop-dialog") === null;
+            const integers =
+              call !== undefined &&
+              [call.x, call.y, call.width, call.height].every((value) => Number.isInteger(value));
+            const inBounds =
+              call !== undefined &&
+              call.x >= 0 &&
+              call.y >= 0 &&
+              call.x + call.width <= 600 &&
+              call.y + call.height <= 800;
+            const ratio = call && call.height > 0 ? call.width / call.height : 0;
+            const line = document.createElement("pre");
+            line.id = "cropprobe";
+            line.textContent =
+              `CROP_DIALOG_OPEN=${dialog !== null} CROP_RATIOS=${ratioButtons.length} ` +
+              `CROP_DEFAULT=${defaultRatio} CROP_BOX=${box !== null} ` +
+              `CROP_DRAG_MOVED=${dragMoved} CROP_SWITCH_16=${ratio16} ` +
+              `CROP_ASPECT_16=${aspect16.toFixed(3)} CROP_SWITCH_916=${ratio916} ` +
+              `CROP_ASPECT_916=${aspect916.toFixed(3)} ` +
+              `CROP_SAVE_CALLS=${cropCalls.length} ` +
+              `CROP_PATH_OK=${call?.path === expectedPath} ` +
+              `CROP_MONITOR_OK=${call?.monitorName === firstMonitor} ` +
+              `CROP_INTEGERS=${integers} CROP_IN_BOUNDS=${inBounds} ` +
+              `CROP_RATIO=${ratio.toFixed(4)} CROP_CLOSED=${closed} ` +
+              `CROP_TOAST=${toast}`;
+            document.body.appendChild(line);
+          }, 400);
+        }, 140);
+      }, 140);
+    }, 140);
+  }, 450);
+}
+
+/**
+ * `?page=settings&previewsettingprobe=1`：设置页「点击预览图」下拉框读写。
+ */
+function previewSettingProbe() {
+  const select = document.querySelector<HTMLSelectElement>(
+    'select[aria-label="点击预览图时的行为"]',
+  );
+  const initial = select?.value ?? "-";
+  const options = select ? Array.from(select.options).map((option) => option.textContent ?? "") : [];
+  if (select) {
+    select.value = "crop";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+  window.setTimeout(() => {
+    const toast = document.querySelector(".wwp-toast")?.textContent ?? "（没有提示）";
+    const line = document.createElement("pre");
+    line.id = "previewsettingprobe";
+    line.textContent =
+      `PREVIEW_SETTING_FOUND=${select !== null} PREVIEW_SETTING_INITIAL=${initial} ` +
+      `PREVIEW_OPTIONS=${options.length} ` +
+      `PREVIEW_SETTING_AFTER=${settingsInfo.general.previewClickAction} ` +
+      `PREVIEW_TOAST=${toast}`;
+    document.body.appendChild(line);
+  }, 350);
+}
+
+/**
+ * `?page=playback&previewcrop=1&previewcropprobe=1`：设置=裁剪时点「下一张」缩略图
+ * 也打开裁剪弹窗，而不是系统看图程序或切纸。
+ */
+function previewCropClickProbe() {
+  const shots = Array.from(document.querySelectorAll<HTMLElement>(".wwp-shot"));
+  const nexts = shots.filter((shot) => shotLabel(shot) === "下一张");
+  const target = nexts[0];
+  const expected = target ? shotPath(target) : "-";
+  const openAtStart = openFileCalls.length;
+  const switchAtStart = nextScreenCalls.length;
+  target?.querySelector<HTMLElement>(".wwp-shot-openable")?.dispatchEvent(
+    new MouseEvent("click", { bubbles: true }),
+  );
+  window.setTimeout(() => {
+    const dialog = document.querySelector<HTMLElement>(".wwp-crop-dialog");
+    const pathTitle = dialog?.querySelector<HTMLElement>(".wwp-crop-path")?.getAttribute("title") ?? "-";
+    const cancel = Array.from(dialog?.querySelectorAll<HTMLButtonElement>("button") ?? []).find(
+      (button) => (button.textContent ?? "").trim() === "取消",
+    );
+    cancel?.click();
+    window.setTimeout(() => {
+      const line = document.createElement("pre");
+      line.id = "previewcropprobe";
+      line.textContent =
+        `PREVIEWCROP_DIALOG=${dialog !== null} PREVIEWCROP_PATH_OK=${pathTitle === expected} ` +
+        `PREVIEWCROP_OPEN_CALLS=${openFileCalls.length - openAtStart} ` +
+        `PREVIEWCROP_SWITCH_CALLS=${nextScreenCalls.length - switchAtStart} ` +
+        `PREVIEWCROP_CLOSED=${document.querySelector(".wwp-crop-dialog") === null}`;
+      document.body.appendChild(line);
+    }, 150);
+  }, 500);
+}
