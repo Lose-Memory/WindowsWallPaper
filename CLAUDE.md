@@ -19,7 +19,7 @@ bun install                    # 前端依赖
 bun run typecheck              # 前端类型检查（必须过，api.ts 的协议类型是手写的）
 bun run app:dev                # 开发模式（前端热重载；改 Rust 要重启进程）
 cd src-tauri
-cargo test --workspace         # 全部测试，无头（当前 362 项，以 AGENTS.md §2 为准）
+cargo test --workspace         # 全部测试，无头（当前 355 项，以 AGENTS.md §2 为准）
 cargo test -p wwp-core <名称>  # 单个测试
 cd ..
 pwsh -File scripts\check-layout.ps1   # 前端排版自检：十三条数字判据 + 六页截图（假后端，不起 Rust）
@@ -35,7 +35,7 @@ pwsh -File scripts\build-package.ps1  # ★ 交付构建的唯一入口（可加
    `pwsh -File scripts\build-package.ps1`。脚本还会校验"前端 invoke 的命令名 vs
    `generate_handler!` 注册名"一一对应。
 2. **`wwp-core` 不允许依赖 `tauri`**（有测试守着）：引擎必须能无头测试，
-   这是全部 362 项测试能随便跑的前提。
+   这是全部 355 项测试能随便跑的前提。
 3. **release 构建的 stdout 不可见**：一切排查看 `release\WindowsWallPaper\logs\app.log`。
 
 ## 架构（三层，边界明确）
@@ -72,11 +72,20 @@ pwsh -File scripts\build-package.ps1  # ★ 交付构建的唯一入口（可加
 
 - **全程中文**：界面、注释、提交信息、文档。
 - **不在项目之外下载任何东西**；需要联网的新依赖先问用户。
-- **从不动用户的文件**：图库路径只读；唯一例外是用户明确要求的 Crop 物理裁剪——保存时原图先移进软件回收站备份，裁剪结果写回原路径原文件名。**任何情况下都不还原壁纸**（§10.10）。
+- **从不动用户的文件**：图库路径只读；**任何情况下都不还原壁纸**（§10.10）。
+  （1.17.0 的 Crop 物理裁剪已在 1.18.0 按用户要求彻底删除。）
 - **交付时清掉测试内容**（`build-package.ps1 -CleanData`，保留 `config/`）。
 - 用户会 C 和 Python、**不熟 Rust**：解释用架构语言，不要堆 Rust 术语。
 - 提交信息写清"为什么"；`git commit -m` 带 `<`/`>` 会被 PowerShell 当重定向，
   **用 `-F 临时文件`**。
+
+## 工作完成后必须清理过程产物
+
+每次完成一项工作（尤其跑过测试、构建、`layout-check.ps1` 之后），收尾时必须清掉本次产生的编译废物与临时文件：
+
+- 优先运行项目根目录的清理脚本：`pwsh -File clean-cache.ps1`（只列不删用 `pwsh -File clean-cache.ps1 -WhatIf`）；
+- 它清 `src-tauri\target`、`dist`、`layout-check-dist`、`layout-check-shots`、`src-tauri\gen`、临时日志与运行时缓存；**不动**源码、`config\`、`data\index\`、`data\trash\`、`ref\`、`release\rollback\`；
+- 自己创建的临时脚本、临时文件也要在收尾前删除；不要把这些过程产物提交进 git，也不要留在工作区。
 
 ## 设计铁律（完整理由在 AGENTS.md §7 / §10）
 

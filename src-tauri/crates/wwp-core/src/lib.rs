@@ -17,8 +17,6 @@ pub mod com;
 #[cfg(windows)]
 pub mod folder_picker;
 pub mod config;
-/// 物理裁剪图片（1.17.0 的 Crop 弹窗）：写回原路径、原图先备份进软件回收站。
-pub mod crop;
 #[cfg(windows)]
 pub mod desktop;
 #[cfg(windows)]

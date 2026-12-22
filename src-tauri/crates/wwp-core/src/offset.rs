@@ -3,7 +3,7 @@
 //! ## 它解决什么
 //!
 //! 播放页预览上的「实际屏幕显示范围」框可以拖动/滚轮调整：这只是在 Fill
-//! 裁切时选择**看源图的哪一块**，不修改原图文件（真正改文件的是 Crop 弹窗）。
+//! 裁切时选择**看源图的哪一块**，不修改原图文件。
 //! 用户要求记住这个位置：重扫图库、重载播放列表、重启程序后都还在。
 //!
 //! ## 为什么单独一个文件
@@ -151,7 +151,7 @@ impl Default for OffsetFile {
 /// 偏移量的内存缓存 + 落盘。
 ///
 /// 与 `config::Settings` 一样用 `Mutex` 保护；几乎所有调用都是读（每次换纸
-/// 查一次），写只发生在用户拖动/滚轮与物理裁剪之后。
+/// 查一次），写只发生在用户滚轮调位与点 Reset 之后。
 pub struct OffsetStore {
     path: Mutex<Option<PathBuf>>,
     entries: Mutex<BTreeMap<String, BTreeMap<String, ImageOffset>>>,
@@ -203,23 +203,24 @@ impl OffsetStore {
         Ok(offset)
     }
 
-    /// 删除某张图在**所有屏幕**上的偏移记录（物理裁剪改变内容之后调用）。
+    /// 删除**某块屏**上这张图的偏移记录（Reset 按钮用），返回是否真的删掉了一条。
     ///
-    /// 裁剪后源图尺寸与构图都变了，旧偏移继续套只会把画面切到奇怪的位置；
-    /// 重置回居中比借一个旧偏移更符合预期。返回删掉的条目数。
-    pub fn remove_path(&self, image_path: &str) -> usize {
+    /// 只删「这块屏 + 这张图」这一条：别的屏幕对同一张图各自调的取景不受影响。
+    /// 删完立即落盘；下一张/别的图没有记录时就是居中。
+    pub fn reset(&self, monitor: &str, image_path: &str) -> bool {
+        let key = monitor_key(monitor);
         let target = normalize(image_path);
-        let mut removed = 0;
+        let mut removed = false;
         {
             let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            for by_path in entries.values_mut() {
-                if by_path.remove(&target).is_some() {
-                    removed += 1;
+            if let Some(by_path) = entries.get_mut(&key) {
+                removed = by_path.remove(&target).is_some();
+                if by_path.is_empty() {
+                    entries.remove(&key);
                 }
             }
-            entries.retain(|_, by_path| !by_path.is_empty());
         }
-        if removed > 0 {
+        if removed {
             let _ = self.save();
         }
         removed
@@ -373,20 +374,34 @@ mod tests {
     }
 
     #[test]
-    fn remove_path_clears_all_monitors_for_that_image_only() {
-        let path = temp_file("remove");
+    fn reset_clears_only_that_screen_and_image_and_persists() {
+        let path = temp_file("reset");
         let store = OffsetStore::new();
         store.attach(path.clone());
         store.set("M1", r"D:\Pics\a.jpg", ImageOffset { x: 0.1, y: 0.5 }).unwrap();
         store.set("M2", r"D:\Pics\a.jpg", ImageOffset { x: 0.9, y: 0.5 }).unwrap();
         store.set("M1", r"D:\Pics\b.jpg", ImageOffset { x: 0.3, y: 0.5 }).unwrap();
 
-        assert_eq!(store.remove_path("d:/pics/A.JPG"), 2);
+        assert!(store.reset("M1", "d:/pics/A.JPG"));
+        assert!(!store.reset("M1", "d:/pics/A.JPG"), "已经删掉后再按一次是空操作");
         assert_eq!(store.get("M1", r"D:\Pics\a.jpg"), ImageOffset::default());
-        assert_eq!(store.get("M2", r"D:\Pics\a.jpg"), ImageOffset::default());
+        assert_eq!(
+            store.get("M2", r"D:\Pics\a.jpg"),
+            ImageOffset { x: 0.9, y: 0.5 },
+            "别的屏幕对同一张图的偏移不受影响"
+        );
         assert_eq!(
             store.get("M1", r"D:\Pics\b.jpg"),
             ImageOffset { x: 0.3, y: 0.5 }
+        );
+
+        // 重新读盘：删除也必须已经落盘。
+        let reloaded = OffsetStore::new();
+        reloaded.attach(path.clone());
+        assert_eq!(reloaded.get("M1", r"D:\Pics\a.jpg"), ImageOffset::default());
+        assert_eq!(
+            reloaded.get("M2", r"D:\Pics\a.jpg"),
+            ImageOffset { x: 0.9, y: 0.5 }
         );
         let _ = fs::remove_file(&path);
     }

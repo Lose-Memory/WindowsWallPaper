@@ -160,19 +160,17 @@ export function WallpaperShot({
   screenHeight?: number;
   /** 当前播放列表的填充方式（只有 fill 会裁切、可移动）。 */
   fitMode?: string;
-  /** 拖框/滚轮时是否立刻重画桌面（「当前显示」为真，「下一张」为假）。 */
+  /** 滚轮调整时是否立刻重画桌面（「当前显示」为真，「下一张」为假）。 */
   applyOnChange?: boolean;
-  /** 是否允许拖动/滚轮（NSFW 模式等不显示当前轮播图时关闭）。 */
+  /** 是否允许滚轮调整（NSFW 模式等不显示当前轮播图时关闭）。 */
   interactive?: boolean;
-  /** 变化时重新读取偏移（物理裁剪后偏移被重置，需要刷新）。 */
+  /** 变化时重新读取偏移（Reset 之后偏移被删掉，需要刷新）。 */
   refreshKey?: number;
   /** 保存偏移失败时浮出来的提示。 */
   notify?: (text: string, kind?: "ok" | "error") => void;
   /**
-   * 单击**缩略图那张图**时做什么（用户 2026-10 的追加要求，见下面的说明）：
-   *
-   * - 「当前显示」那格 → 用系统默认看图程序打开这张图（看清它本身）；
-   * - 「下一张」那格 → 立刻把这块屏切到这一张。
+   * 单击**缩略图那张图**时做什么：用系统默认看图程序打开这张图。
+   * 「当前显示」与「下一张」两格一致；「下一张」不再负责切换壁纸。
    */
   onOpen?: () => void;
   /**
@@ -201,18 +199,7 @@ export function WallpaperShot({
     height: number;
   } | null>(null);
   const [offset, setOffset] = React.useState<ImageOffset>({ x: 0.5, y: 0.5 });
-  const [dragging, setDragging] = React.useState(false);
   const offsetRef = React.useRef<ImageOffset>(offset);
-  const dragRef = React.useRef<{
-    pointerId: number;
-    startX: number;
-    startY: number;
-    startOffset: ImageOffset;
-    freeX: number;
-    freeY: number;
-    contentWidth: number;
-    contentHeight: number;
-  } | null>(null);
   const sendRef = React.useRef<{
     timer: number | null;
     inFlight: boolean;
@@ -232,14 +219,14 @@ export function WallpaperShot({
     return () => observer.disconnect();
   }, []);
 
-  // 路径/屏幕变化（或物理裁剪后 refreshKey 变）时读一次保存的偏移。
+  // 路径/屏幕变化（或 Reset 后 refreshKey 变）时读一次保存的偏移。
   React.useEffect(() => {
     if (!path || !monitorName) return;
     let cancelled = false;
     api
       .wallpaperOffsetGet(monitorName, path)
       .then((saved) => {
-        if (cancelled || dragRef.current) return;
+        if (cancelled) return;
         const next = { x: clampOffset(saved.x), y: clampOffset(saved.y) };
         offsetRef.current = next;
         setOffset(next);
@@ -263,7 +250,7 @@ export function WallpaperShot({
     [],
   );
 
-  // 把偏移发给后端：同一时刻只留一个请求在途，拖动/滚轮期间只保留最新值。
+  // 把偏移发给后端：同一时刻只留一个请求在途，连续滚轮期间只保留最新值。
   // 这样桌面重画再慢也不会排队积压；最后一次位置一定发得出去。
   const scheduleSend = React.useCallback(
     (next: ImageOffset) => {
@@ -327,17 +314,26 @@ export function WallpaperShot({
   );
 
   // 滚轮：必须用非被动监听才能 preventDefault（否则页面会跟着滚）。
-  // 方向（用户规定）：普通滚轮上 → 图像左移/框右移，下反之；
-  // Ctrl + 滚轮上 → 图像上移/框下移，下反之。
+  //
+  // 方向（用户 1.18.0 确认）：
+  // - 竖屏默认（不按 Ctrl）：滚轮上 → 虚线框左移，下 → 右移；
+  //   按住 Ctrl 改为上下：上 → 框上移，下 → 框下移。
+  // - 横屏默认（不按 Ctrl）：滚轮上 → 虚线框上移，下 → 下移；
+  //   按住 Ctrl 改为左右：上 → 框左移，下 → 框右移。
+  // 即：上滚总是让框往"左上"走、下滚往"右下"走；轴由屏幕朝向 + Ctrl 决定。
   React.useEffect(() => {
     const element = frameRef.current;
     if (!element || !canInteract) return;
     const onWheel = (event: WheelEvent) => {
       event.preventDefault();
-      const direction = event.deltaY < 0 ? 1 : -1;
+      const direction = event.deltaY < 0 ? -1 : 1;
       const current = offsetRef.current;
       const step = 0.05;
-      if (event.ctrlKey || event.metaKey) {
+      const heldCtrl = event.ctrlKey || event.metaKey;
+      const portrait = (screenHeight ?? 0) > (screenWidth ?? 0);
+      // 竖屏不按 Ctrl 调横向、按 Ctrl 调纵向；横屏相反。
+      const vertical = portrait ? heldCtrl : !heldCtrl;
+      if (vertical) {
         applyOffset({ x: current.x, y: current.y + direction * step });
       } else {
         applyOffset({ x: current.x + direction * step, y: current.y });
@@ -345,69 +341,14 @@ export function WallpaperShot({
     };
     element.addEventListener("wheel", onWheel, { passive: false });
     return () => element.removeEventListener("wheel", onWheel);
-  }, [canInteract, applyOffset]);
+  }, [canInteract, applyOffset, screenWidth, screenHeight]);
 
-  const onRangePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (!canInteract || !geometry || !loadedImageSize) return;
-    if (event.button !== 0) return;
-    event.preventDefault();
-    event.stopPropagation();
-    dragRef.current = {
-      pointerId: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
-      startOffset: offsetRef.current,
-      freeX: geometry.freeX,
-      freeY: geometry.freeY,
-      contentWidth: geometry.content.width,
-      contentHeight: geometry.content.height,
-    };
-    setDragging(true);
-    try {
-      event.currentTarget.setPointerCapture(event.pointerId);
-    } catch {
-      // 合成事件（排版自检）没有活跃指针，捕获会抛 NotFoundError；不影响拖动逻辑。
-    }
-  };
-  const onRangePointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
-    const drag = dragRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    event.preventDefault();
-    event.stopPropagation();
-    const dx = event.clientX - drag.startX;
-    const dy = event.clientY - drag.startY;
-    const nextX =
-      drag.freeX > 1e-6
-        ? drag.startOffset.x + dx / (drag.contentWidth * drag.freeX)
-        : drag.startOffset.x;
-    const nextY =
-      drag.freeY > 1e-6
-        ? drag.startOffset.y + dy / (drag.contentHeight * drag.freeY)
-        : drag.startOffset.y;
-    applyOffset({ x: nextX, y: nextY });
-  };
-  const finishRangeDrag = (event: React.PointerEvent<HTMLDivElement>) => {
-    const drag = dragRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    dragRef.current = null;
-    setDragging(false);
-    try {
-      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-        event.currentTarget.releasePointerCapture(event.pointerId);
-      }
-    } catch {
-      // 同上：合成事件不需要释放捕获。
-    }
-  };
-
-  // 图片本身可点：「当前显示」那格是"打开看"，「下一张」那格是"切过去"。
+  // 图片本身可点：两格都是"用系统默认看图程序打开这张图"。
   const openable = Boolean(path && onOpen);
   // 路径那一行可点：打开所在目录并选中它。**必须真有这张图**才点得动。
   const revealable = Boolean(path && onReveal);
   // 右键复制文件名：同样只在真有这张图时成立（占位文字没有文件名可复制）。
   const copyable = Boolean(path && onCopyName);
-  // 「下一张」那格整格可点，但**必须真有下一张**才点得动：固定单图 / NSFW 模式 /
-  // 轮播没跑 / 筛完一张不剩时，这格显示的是占位说明，点了也没有下一张可切。
 
   // 预览框里显示什么：拿不到图时——先说清为什么（后端的原话，或"正在取"），
   // 只有**确实没有这张图**时才显示调用方给的短说明。
@@ -463,17 +404,11 @@ export function WallpaperShot({
             { className: shot.error ? "wwp-shot-empty wwp-bad" : "wwp-shot-empty" },
             emptyText,
           ),
-      // 「实际屏幕显示范围」框（1.17.0）：两屏的当前/下一张都画。
-      // 只有 Fill 且图片与屏幕比例不同、有移动余量时才能拖/滚轮。
+      // 「实际屏幕显示范围」框（1.17.0）：两屏的当前/下一张都画，蓝色细线；
+      // 不可用鼠标拖动（鼠标点击图片本身就是"打开这张图"），只能用滚轮调整。
       geometry
         ? React.createElement("div", {
-            className: `wwp-shot-range${
-              canInteract
-                ? dragging
-                  ? " wwp-shot-range-movable wwp-shot-range-dragging"
-                  : " wwp-shot-range-movable"
-                : ""
-            }`,
+            className: "wwp-shot-range",
             "data-monitor": monitorName ?? "",
             style: {
               left: `${geometry.range.left}px`,
@@ -481,11 +416,6 @@ export function WallpaperShot({
               width: `${geometry.range.width}px`,
               height: `${geometry.range.height}px`,
             },
-            onClick: (event: React.MouseEvent) => event.stopPropagation(),
-            onPointerDown: onRangePointerDown,
-            onPointerMove: onRangePointerMove,
-            onPointerUp: finishRangeDrag,
-            onPointerCancel: finishRangeDrag,
           })
         : null,
     ),

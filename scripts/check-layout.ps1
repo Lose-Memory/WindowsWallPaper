@@ -726,8 +726,11 @@ if ($screen -notmatch 'PSCREEN_PREV_BUTTONS=2') {
 if ($screen -notmatch 'PSCREEN_NEXT_BUTTONS=2') {
     $failures += "每屏的「下一张」按钮数不对（两块屏各一个）：$screen"
 }
-if ($screen -notmatch 'PSCREEN_CROP_BUTTONS=2') {
-    $failures += "每屏缺少 Crop 按钮（两块屏各一个）：$screen"
+if ($screen -notmatch 'PSCREEN_RESET_BUTTONS=2') {
+    $failures += "每屏缺少 Reset 按钮（两块屏各一个）：$screen"
+}
+if ($screen -match 'PSCREEN_CROP') {
+    $failures += "每屏不应再出现 Crop 按钮（1.18.0 已改成 Reset）：$screen"
 }
 if ($screen -notmatch 'PSCREEN_DELETE_BUTTONS=2') {
     $failures += "每屏的删除按钮没有改成 Delete：$screen"
@@ -735,8 +738,8 @@ if ($screen -notmatch 'PSCREEN_DELETE_BUTTONS=2') {
 if ($screen -notmatch 'PSCREEN_STOP_BUTTONS=1' -or $screen -notmatch 'PSCREEN_START_BUTTONS=1') {
     $failures += "每屏的暂停/继续按钮应显示 Stop / Start（各一个）：$screen"
 }
-if ($screen -notmatch 'PSCREEN_FIRST_ORDER=Last,Next,Crop,Delete,Stop') {
-    $failures += "每屏按钮顺序应为 Last / Next / Crop / Delete / Stop：$screen"
+if ($screen -notmatch 'PSCREEN_FIRST_ORDER=Last,Next,Reset,Delete,Stop') {
+    $failures += "每屏按钮顺序应为 Last / Next / Reset / Delete / Stop：$screen"
 }
 if ($screen -notmatch 'PSCREEN_GLOBAL_PREV=true') {
     $failures += "顶部的全局「上一张」不见了（用户要求保留）：$screen"
@@ -751,98 +754,55 @@ if ($screen -notmatch 'PSCREEN_NEXT_CALL=true') {
     $failures += "点每屏的「下一张」调用的不是 playback_next_screen、或带错了显示器名：$screen"
 }
 
-# --- 判据 12：左侧栏宽度/品牌、预览范围框、滚轮与拖动（1.17.0）---------------
-Write-Step '判据 12：侧栏 WWP/164px、预览显示范围框拖动与滚轮'
+# --- 判据 12：左侧栏、蓝色细线显示范围框、滚轮方向与不可拖动（1.18.0）-------
+Write-Step '判据 12：侧栏、蓝色范围框、横屏/竖屏滚轮方向与不可拖动'
 $ui = Get-Marker (Get-Dom '?page=playback&uiprobe=1') 'UI_SIDEBAR_W=[^<]*'
-Write-Host "  $ui"
-if ($ui -notmatch 'UI_SIDEBAR_W=164') {
-    $failures += "左侧栏默认宽度不是 164px：$ui"
+Write-Host "  横屏：$ui"
+foreach ($needle in @(
+    'UI_SIDEBAR_W=164', 'UI_BRAND=WWP', 'UI_BRAND_TITLE=WindowsWallPaper',
+    'UI_RESIZER=true', 'UI_RANGES=4', 'UI_RANGE_INSIDE=true',
+    'UI_RANGE_STYLE=solid:1px:none', 'UI_ORIENTATION=landscape',
+    'UI_PRIMARY_OK=true', 'UI_SECONDARY_OK=true', 'UI_CTRL_OK=true',
+    'UI_NEXT_NOAPPLY=true', 'UI_POINTER_THROUGH=true', 'UI_DRAG_NO_CALL=true'
+)) {
+    if ($ui -notmatch [regex]::Escape($needle)) {
+        $failures += "横屏范围框/滚轮探针缺少 $needle：$ui"
+    }
 }
-if ($ui -notmatch 'UI_BRAND=WWP') {
-    $failures += "品牌名没有缩成 WWP：$ui"
+if ($ui -notmatch 'UI_RANGE_COLOR=rgb\((47, 107, 237|111, 147, 255)\)') {
+    $failures += "显示范围框不是蓝色细线（应为界面强调蓝）：$ui"
 }
-if ($ui -notmatch 'UI_BRAND_TITLE=WindowsWallPaper') {
-    $failures += "品牌缩写缺少全名悬浮提示：$ui"
-}
-if ($ui -notmatch 'UI_RESIZER=true') {
-    $failures += "左侧栏没有可拖的宽度分隔线：$ui"
-}
-if ($ui -notmatch 'UI_RANGES=4') {
-    $failures += "两屏的当前/下一张没有都画出显示范围框：$ui"
-}
-if ($ui -notmatch 'UI_RANGES_MOVABLE=2') {
-    $failures += "可拖动的显示范围框数量不对（假数据里只有 fill 填充的那块屏的当前/下一张可动，应为 2）：$ui"
-}
-if ($ui -notmatch 'UI_RANGE_INSIDE=true') {
-    $failures += "显示范围框超出了预览图/预览框：$ui"
-}
-if ($ui -notmatch 'UI_WHEEL_UP_X=true' -or $ui -notmatch 'UI_WHEEL_UP_APPLY=true') {
-    $failures += "滚轮上滚没有让当前屏的框右移并重画桌面：$ui"
-}
-if ($ui -notmatch 'UI_WHEEL_RANGE_MOVED=true') {
-    $failures += "滚轮之后界面上的范围框没有跟着动：$ui"
-}
-if ($ui -notmatch 'UI_WHEEL_DOWN_X=true') {
-    $failures += "滚轮下滚没有让框左移：$ui"
-}
-if ($ui -notmatch 'UI_WHEEL_CTRL_Y=true') {
-    $failures += "Ctrl+滚轮上滚没有调整纵向位置：$ui"
-}
-if ($ui -notmatch 'UI_WHEEL_NEXT_NOAPPLY=true') {
-    $failures += "拖下一张的范围时不应重画当前桌面（applyNow 应为 false）：$ui"
-}
-if ($ui -notmatch 'UI_DRAG_MOVED=true') {
-    $failures += "拖动显示范围框没有改变偏移：$ui"
+$uiPortrait = Get-Marker (Get-Dom '?page=playback&portraitfill=1&portraitprobe=1&uiprobe=1') 'UI_SIDEBAR_W=[^<]*'
+Write-Host "  竖屏：$uiPortrait"
+foreach ($needle in @(
+    'UI_ORIENTATION=portrait', 'UI_PRIMARY_OK=true', 'UI_SECONDARY_OK=true',
+    'UI_CTRL_OK=true', 'UI_NEXT_NOAPPLY=true',
+    'UI_POINTER_THROUGH=true', 'UI_DRAG_NO_CALL=true'
+)) {
+    if ($uiPortrait -notmatch [regex]::Escape($needle)) {
+        $failures += "竖屏滚轮方向/不可拖探针缺少 $needle：$uiPortrait"
+    }
 }
 
-# --- 判据 13：Crop 弹窗、设置项与预览点击行为（1.17.0）-----------------------
-Write-Step '判据 13：Crop 弹窗比例/拖动/保存、预览点击设置'
-$crop = Get-Marker (Get-Dom '?page=playback&cropprobe=1') 'CROP_DIALOG_OPEN=[^<]*'
-Write-Host "  $crop"
+# --- 判据 13：Reset 按钮恢复居中并删偏移，设置页不再有裁剪选项（1.18.0） ----
+Write-Step '判据 13：Reset 按钮、删除 Crop 与设置项'
+$reset = Get-Marker (Get-Dom '?page=playback&resetprobe=1') 'RESET_FOUND=[^<]*'
+Write-Host "  $reset"
 foreach ($needle in @(
-    'CROP_DIALOG_OPEN=true', 'CROP_RATIOS=2', 'CROP_DEFAULT=9:16', 'CROP_BOX=true',
-    'CROP_DRAG_MOVED=true', 'CROP_SWITCH_16=true', 'CROP_SWITCH_916=true',
-    'CROP_SAVE_CALLS=1', 'CROP_PATH_OK=true', 'CROP_MONITOR_OK=true',
-    'CROP_INTEGERS=true', 'CROP_IN_BOUNDS=true', 'CROP_CLOSED=true'
+    'RESET_FOUND=true', 'RESET_ENABLED=true', 'RESET_CALLS=1',
+    'RESET_PATH_OK=true', 'RESET_MONITOR_OK=true',
+    'RESET_TOAST=已将当前壁纸恢复为默认居中显示'
 )) {
-    if ($crop -notmatch [regex]::Escape($needle)) {
-        $failures += "Crop 探针缺少 $needle：$crop"
+    if ($reset -notmatch [regex]::Escape($needle)) {
+        $failures += "Reset 探针缺少 $needle：$reset"
     }
 }
-if ($crop -notmatch 'CROP_ASPECT_16=1\.77\d') {
-    $failures += "切到 16:9 时裁剪框比例不对：$crop"
+$settingsDom = Get-Dom '?page=settings'
+if ($settingsDom -match '点击预览图') {
+    $failures += '设置页仍然出现「点击预览图」选项（1.18.0 已取消预览点击设置）'
 }
-if ($crop -notmatch 'CROP_ASPECT_916=0\.56\d') {
-    $failures += "切回 9:16 时裁剪框比例不对：$crop"
-}
-if ($crop -notmatch 'CROP_RATIO=0\.56\d') {
-    $failures += "保存时提交的矩形不是 9:16：$crop"
-}
-if ($crop -notmatch 'CROP_TOAST=已裁剪') {
-    $failures += "裁剪保存后没有把后端结果浮出来：$crop"
-}
-$previewCrop = Get-Marker (Get-Dom '?page=playback&previewcrop=1&previewcropprobe=1') 'PREVIEWCROP_DIALOG=[^<]*'
-Write-Host "  $previewCrop"
-foreach ($needle in @(
-    'PREVIEWCROP_DIALOG=true', 'PREVIEWCROP_PATH_OK=true', 'PREVIEWCROP_OPEN_CALLS=0',
-    'PREVIEWCROP_SWITCH_CALLS=0', 'PREVIEWCROP_CLOSED=true'
-)) {
-    if ($previewCrop -notmatch [regex]::Escape($needle)) {
-        $failures += "设置=裁剪时点下一张预览的探针缺少 $needle：$previewCrop"
-    }
-}
-$previewSetting = Get-Marker (Get-Dom '?page=settings&previewsettingprobe=1') 'PREVIEW_SETTING_FOUND=[^<]*'
-Write-Host "  $previewSetting"
-foreach ($needle in @(
-    'PREVIEW_SETTING_FOUND=true', 'PREVIEW_SETTING_INITIAL=view', 'PREVIEW_OPTIONS=2',
-    'PREVIEW_SETTING_AFTER=crop'
-)) {
-    if ($previewSetting -notmatch [regex]::Escape($needle)) {
-        $failures += "设置页「点击预览图」探针缺少 $needle：$previewSetting"
-    }
-}
-if ($previewSetting -notmatch 'PREVIEW_TOAST=已改为：点击预览图打开裁剪弹窗') {
-    $failures += "设置页改「点击预览图」后没有给出反馈：$previewSetting"
+if ($settingsDom -match '裁剪') {
+    $failures += '设置页仍然出现与裁剪相关的入口（1.18.0 已彻底取消裁剪功能）'
 }
 
 # 构建期那道闸（`frontend/api.ts` 的命令名 vs `generate_handler!`）也在这里跑一遍：

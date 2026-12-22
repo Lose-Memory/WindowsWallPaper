@@ -261,7 +261,7 @@ pub fn wallpaper_offset_get(
 
 /// 写某屏某图的取景偏移；`apply_now` 为真时立刻按新偏移重画当前壁纸。
 ///
-/// 预览框拖动/滚轮走这里。偏移写进独立的 `data/image-offsets.json`，
+/// 预览框滚轮走这里。偏移写进独立的 `data/image-offsets.json`，
 /// 不碰原图、不碰设置与播放列表（重扫/重载都不丢）。
 #[tauri::command]
 pub fn wallpaper_offset_set(
@@ -280,323 +280,29 @@ pub fn wallpaper_offset_set(
     if apply_now {
         // 轮播没在跑/固定单图时只存偏移（下次换纸/加载时生效），不算错误。
         if let Err(error) = state.playback.reposition_current(&monitor_name) {
-            log::debug!("侧栏/预览实时重画跳过（{monitor_name}）：{error}");
+            log::debug!("预览实时重画跳过（{monitor_name}）：{error}");
         }
     }
     Ok(saved)
 }
 
-/// Crop 弹窗用的预览图：data URL + 源图像素尺寸（已按 EXIF 摆正）。
-///
-/// 解码原图可能在几百毫秒级，因此是 `async` + `spawn_blocking`（与缩略图同理）。
+/// Reset 按钮：删掉该屏当前壁纸的偏移记录（`data/image-offsets.json` 里这一条），
+/// 并立刻按居中重新画当前桌面；别的屏幕/别的图不受影响。
 #[tauri::command]
-pub async fn wallpaper_crop_preview(path: String) -> Result<wwp_core::crop::CropPreview, String> {
-    tauri::async_runtime::spawn_blocking(move || wwp_core::crop::preview(std::path::Path::new(&path)))
-        .await
-        .map_err(|error| format!("生成裁剪预览失败：{error}"))?
-}
-
-/// 物理裁剪一张图（1.17.0）：写回原路径原文件名，原图先移进软件回收站，
-/// 同步更新图库索引并处理桌面与播放队列（用户确认的规则）：
-///
-/// - 裁的是**当前显示**那张且新比例仍符合本屏筛选 → 立刻刷新当前壁纸；
-/// - 不符合 → 把这张移出本屏候选并切到原预告的「下一张」；
-/// - 裁的是**下一张** → 当前壁纸不动；若新比例不符合本屏筛选，把它移出本屏
-///   序列并让「下一张」自动补一张新的。
-#[tauri::command]
-pub async fn wallpaper_crop(
-    app: AppHandle,
-    path: String,
+pub fn wallpaper_offset_reset(
+    state: State<'_, AppState>,
     monitor_name: String,
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
-) -> Result<CropResult, String> {
-    let trash_dir = {
-        let state = app.state::<AppState>();
-        state.trash_dir()
-    };
-    let source = PathBuf::from(&path);
-    let report = tauri::async_runtime::spawn_blocking(move || {
-        wwp_core::crop::crop_file(
-            &source,
-            wwp_core::crop::CropRect {
-                x,
-                y,
-                width,
-                height,
-            },
-            &trash_dir,
-        )
-    })
-    .await
-    .map_err(|error| format!("裁剪任务没能完成：{error}"))??;
-
-    let state = app.state::<AppState>();
-    apply_crop_aftermath(&state, &report, &monitor_name)
-}
-
-/// 裁剪完成之后的状态更新（从 `wallpaper_crop` 抽出来便于阅读与测试）。
-fn apply_crop_aftermath(
-    state: &AppState,
-    report: &wwp_core::crop::CropReport,
-    monitor_name: &str,
-) -> Result<CropResult, String> {
-    let path = report.path.as_str();
-    let target_monitor = monitor_name.trim().to_string();
-
-    // 内容与尺寸都变了：旧的取景偏移不再适用，清掉（所有屏幕上的这张图）。
-    state.playback.offsets().remove_path(path);
-
-    // 图库索引：更新所有包含这张图的图库条目（宽高/修改时间/大小/方向）。
-    let index_note = match update_index_after_crop(state, &report) {
-        Ok(updated) => {
-            log::info!("裁剪后已更新 {updated} 个图库索引条目：{path}");
-            String::new()
-        }
-        Err(note) => {
-            log::warn!("裁剪后索引未同步（{note}）");
-            format!("；索引未同步（{note}）")
-        }
-    };
-
-    // 编辑检测的旧基线作废：否则 1.5 秒后会把它当作外部编辑再刷新/切换一次。
-    let _ = state.playback.reset_edit_watchers(path);
-
-    let settings = state.settings();
-    let normalized = wwp_core::library::exclude::normalize(path);
-    let same = |candidate: Option<String>| {
-        candidate
-            .map(|value| wwp_core::library::exclude::normalize(&value) == normalized)
-            .unwrap_or(false)
-    };
-    let current = state.playback.current_for(&target_monitor);
-    let next = state.playback.next_for(&target_monitor);
-    let is_static = state.playback.is_static_screen(&target_monitor);
-    let (aspect_min, aspect_max) = monitor_aspect_bounds(&settings, &target_monitor);
-    let fits = wwp_core::engine::aspect_within_bounds(
-        report.width,
-        report.height,
-        aspect_min,
-        aspect_max,
+    path: String,
+) -> Result<(), String> {
+    let removed = state.playback.offsets().reset(&monitor_name, &path);
+    log::info!(
+        "重置取景偏移：{monitor_name} / {path}（{}）",
+        if removed { "已删除记录" } else { "本来就没有记录" }
     );
-    let target = if same(current) {
-        CropTarget::Current
-    } else if same(next) {
-        CropTarget::Next
-    } else {
-        CropTarget::Other
-    };
-
-    let mut action = "saved";
-    let message: String;
-    match decide_crop_route(target, is_static, fits) {
-        CropRoute::RefreshCurrent => match state.playback.reposition_current(&target_monitor) {
-            Ok(()) => {
-                action = "refreshed";
-                message = "已裁剪并更新当前壁纸（原图已备份到软件回收站）".to_string();
-            }
-            Err(error) => {
-                log::debug!("裁剪后刷新当前壁纸跳过（{target_monitor}）：{error}");
-                message = "已裁剪并保存；轮播未在运行，下次显示这张时会用新图（原图已备份到软件回收站）".to_string();
-            }
-        },
-        CropRoute::SkipCurrent => {
-            match state.playback.skip_cropped_current(&target_monitor, path) {
-                Ok(()) => {
-                    action = "switched";
-                    message = "裁剪后的比例不符合本屏筛选，已切换到下一张（原图已备份到软件回收站）".to_string();
-                }
-                Err(error) => {
-                    log::debug!("裁剪后切下一张跳过（{target_monitor}）：{error}");
-                    message = "已裁剪并保存；裁剪后的比例不符合本屏筛选，轮播未运行，下次加载会跳过它".to_string();
-                }
-            }
-            state.playback.purge_path_from_plan_for(&target_monitor, path);
-        }
-        CropRoute::RemoveNext => {
-            match state.playback.forget_candidate_silently(&target_monitor, path) {
-                Ok(()) => {
-                    action = "removed-next";
-                    message = "已裁剪下一张；比例不符合本屏筛选，已从本屏下一张里移除（原图已备份到软件回收站）".to_string();
-                }
-                Err(error) => {
-                    log::debug!("裁剪后移除下一张跳过（{target_monitor}）：{error}");
-                    message = "已裁剪并保存（原图已备份到软件回收站）".to_string();
-                }
-            }
-            state.playback.purge_path_from_plan_for(&target_monitor, path);
-        }
-        CropRoute::SaveOnly => {
-            message = if target == CropTarget::Next {
-                "已裁剪下一张；当前壁纸不变（原图已备份到软件回收站）".to_string()
-            } else {
-                "已裁剪并保存（原图已备份到软件回收站）".to_string()
-            };
-        }
+    if let Err(error) = state.playback.reposition_current(&monitor_name) {
+        log::debug!("重置后重画跳过（{monitor_name}）：{error}");
     }
-
-    // 其它屏幕：这张图若因比例变化不再符合它们的筛选，静默移出候选
-    // （当前正在显示的壁纸不立刻换，下一次切换自然离开）。
-    for screen in state.playback.status().screens {
-        if screen
-            .monitor_name
-            .eq_ignore_ascii_case(&target_monitor)
-        {
-            continue;
-        }
-        let (min, max) = monitor_aspect_bounds(&settings, &screen.monitor_name);
-        if !wwp_core::engine::aspect_within_bounds(report.width, report.height, min, max) {
-            let _ = state
-                .playback
-                .forget_candidate_silently(&screen.monitor_name, path);
-            state
-                .playback
-                .purge_path_from_plan_for(&screen.monitor_name, path);
-        }
-    }
-
-    log::info!("裁剪完成：{path} -> {}×{}，动作 {action}{index_note}", report.width, report.height);
-    Ok(CropResult {
-        message: format!("{message}{index_note}"),
-        path: report.path.clone(),
-        width: report.width,
-        height: report.height,
-        action: action.to_string(),
-    })
-}
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CropResult {
-    pub message: String,
-    pub path: String,
-    pub width: u32,
-    pub height: u32,
-    /// `refreshed` | `switched` | `removed-next` | `saved`
-    pub action: String,
-}
-
-/// 被裁剪的这张图在目标屏上是什么身份。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CropTarget {
-    Current,
-    Next,
-    Other,
-}
-
-/// 裁剪之后要对目标屏做什么（用户 1.17.0 确认的规则）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CropRoute {
-    /// 裁的是当前图且新比例符合本屏筛选（或固定单图）→ 立刻刷新当前壁纸。
-    RefreshCurrent,
-    /// 裁的是当前图但新比例不符合本屏筛选 → 切到下一张。
-    SkipCurrent,
-    /// 裁的是下一张且新比例不符合本屏筛选 → 静默移出候选，当前壁纸不动。
-    RemoveNext,
-    /// 只保存、索引与缩略图更新（下一张符合筛选、或不是当前/下一张）。
-    SaveOnly,
-}
-
-fn decide_crop_route(target: CropTarget, is_static: bool, fits: bool) -> CropRoute {
-    match target {
-        CropTarget::Current if is_static || fits => CropRoute::RefreshCurrent,
-        CropTarget::Current => CropRoute::SkipCurrent,
-        CropTarget::Next if fits => CropRoute::SaveOnly,
-        CropTarget::Next => CropRoute::RemoveNext,
-        CropTarget::Other => CropRoute::SaveOnly,
-    }
-}
-
-/// 把一份索引里匹配该路径的条目改成裁剪后的尺寸与文件属性；返回改了几条。
-fn update_entries_for_crop(
-    entries: &mut [library::LibraryEntry],
-    target_normalized: &str,
-    width: u32,
-    height: u32,
-    format: &str,
-    mtime: i64,
-    size: u64,
-) -> usize {
-    let mut changed = 0;
-    for entry in entries.iter_mut() {
-        if wwp_core::library::exclude::normalize(&entry.p) == target_normalized {
-            entry.w = width;
-            entry.h = height;
-            entry.or = 1;
-            entry.fmt = format.to_string();
-            entry.mt = mtime;
-            entry.sz = size;
-            entry.ok = 1;
-            changed += 1;
-        }
-    }
-    changed
-}
-
-fn monitor_aspect_bounds(
-    settings: &wwp_core::config::Settings,
-    monitor_name: &str,
-) -> (Option<f64>, Option<f64>) {
-    settings
-        .monitors
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(monitor_name))
-        .map(|(_, monitor)| (monitor.filter.aspect_min, monitor.filter.aspect_max))
-        .unwrap_or((None, None))
-}
-
-/// 裁剪后同步图库索引：把所有包含这张图的图库索引条目改成新尺寸/新文件属性。
-fn update_index_after_crop(
-    state: &AppState,
-    report: &wwp_core::crop::CropReport,
-) -> Result<usize, String> {
-    if state.scanning.load(Ordering::SeqCst) {
-        // 扫描正在重写索引文件，不跟它抢；下一次扫描会因为 mtime/大小变了自动更新。
-        return Err("扫描进行中".to_string());
-    }
-    let target = wwp_core::library::exclude::normalize(&report.path);
-    let metadata = std::fs::metadata(&report.path)
-        .map_err(|e| format!("读取裁剪后的文件属性失败：{e}"))?;
-    let mtime = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let size = metadata.len();
-
-    let settings = state.settings();
-    let mut updated = 0usize;
-    for root in &settings.libraries {
-        let prefix = wwp_core::library::exclude::normalize(&root.to_string_lossy());
-        if prefix.is_empty() || !(target == prefix || target.starts_with(&format!("{prefix}/"))) {
-            continue;
-        }
-        let paths = IndexPaths::new(&state.index_dir(), &library::library_id(root));
-        if !paths.rows.is_file() {
-            continue;
-        }
-        let (meta, mut entries) = library::index::load(&paths).map_err(|e| e.to_string())?;
-        let changed = update_entries_for_crop(
-            &mut entries,
-            &target,
-            report.width,
-            report.height,
-            &report.format,
-            mtime,
-            size,
-        );
-        if changed > 0 {
-            library::index::save(&paths, &meta, &entries).map_err(|e| e.to_string())?;
-            updated += changed;
-        }
-    }
-    if updated == 0 {
-        return Err("这张图不属于任何已建索引的图库".to_string());
-    }
-    Ok(updated)
+    Ok(())
 }
 
 /// 一张**壁纸**的缩略图（data URL，直接给 `<img src>` 用）。
@@ -696,8 +402,6 @@ pub struct GeneralView {
     pub trash_limit: u32,
     /// 左侧导航栏宽度（CSS 像素，120 ~ 320）。
     pub sidebar_width: u32,
-    /// 点击播放页预览图时做什么：`view`（系统看图程序）或 `crop`（裁剪弹窗）。
-    pub preview_click_action: String,
     /// 单击托盘图标做什么：`open-window` 或 `next-wallpaper`。
     pub tray_click_action: String,
 }
@@ -888,7 +592,6 @@ pub fn settings_info(state: State<'_, AppState>) -> SettingsInfo {
             cleanup_expanded: settings.general.cleanup_expanded,
             trash_limit: settings.general.trash_limit,
             sidebar_width: wwp_core::config::clamp_sidebar_width(settings.general.sidebar_width),
-            preview_click_action: settings.general.preview_click_action.as_str().to_string(),
             tray_click_action: settings.general.tray_click_action.as_str().to_string(),
         },
         monitors,
@@ -1796,8 +1499,6 @@ pub struct SettingsPatch {
     pub trash_limit: Option<u32>,
     /// 左侧导航栏宽度（CSS 像素，后端会夹到 120 ~ 320）。
     pub sidebar_width: Option<u32>,
-    /// 点击预览图的行为：`view` | `crop`。
-    pub preview_click_action: Option<String>,
     /// 单击托盘图标做什么：`open-window` | `next-wallpaper`。
     pub tray_click_action: Option<String>,
     /// 每屏修改：键是显示器名，值是只包含"要改的字段"的对象。
@@ -2169,14 +1870,6 @@ pub fn settings_update(state: State<'_, AppState>, patch: SettingsPatch) -> Resu
     if let Some(width) = patch.sidebar_width {
         // 纯界面偏好：只存下来，下次打开界面照这个宽度；不重建轮播、不碰壁纸。
         settings.general.sidebar_width = wwp_core::config::clamp_sidebar_width(width);
-    }
-    if let Some(action) = &patch.preview_click_action {
-        // 选一个的设置项：认不出的写法拒绝保存（与托盘单击行为一致）。
-        settings.general.preview_click_action = match action.as_str() {
-            "view" => wwp_core::config::PreviewClickAction::View,
-            "crop" => wwp_core::config::PreviewClickAction::Crop,
-            other => return Err(format!("未知的预览图点击行为：{other}")),
-        };
     }
     if let Some(action) = &patch.tray_click_action {
         // 认不出的写法**拒绝保存**而不是退回默认值：这是一个"选一个"的设置项，
@@ -3632,86 +3325,6 @@ mod tests {
         assert_eq!(
             settings.monitors[r"\\.\DISPLAY2"].current_playlist, "list1",
             "指着还在的列表的屏不能被连带清掉"
-        );
-    }
-
-    #[test]
-    fn crop_route_follows_the_users_rules() {
-        // 当前图、比例符合（或固定单图）→ 刷新当前壁纸
-        assert_eq!(
-            decide_crop_route(CropTarget::Current, false, true),
-            CropRoute::RefreshCurrent
-        );
-        assert_eq!(
-            decide_crop_route(CropTarget::Current, true, false),
-            CropRoute::RefreshCurrent,
-            "固定单图没有下一张，裁完只刷新它自己"
-        );
-        // 当前图、比例不符合 → 直接切下一张
-        assert_eq!(
-            decide_crop_route(CropTarget::Current, false, false),
-            CropRoute::SkipCurrent
-        );
-        // 下一张：符合就只保存（当前壁纸不动），不符合就静默移出
-        assert_eq!(
-            decide_crop_route(CropTarget::Next, false, true),
-            CropRoute::SaveOnly
-        );
-        assert_eq!(
-            decide_crop_route(CropTarget::Next, false, false),
-            CropRoute::RemoveNext
-        );
-        // 既不是当前也不是下一张：只保存
-        assert_eq!(
-            decide_crop_route(CropTarget::Other, false, false),
-            CropRoute::SaveOnly
-        );
-    }
-
-    #[test]
-    fn update_entries_for_crop_updates_only_the_matching_entry() {
-        let mut entries = vec![
-            library::LibraryEntry {
-                p: r"D:\Pics\A.JPG".to_string(),
-                w: 4000,
-                h: 3000,
-                mt: 1,
-                sz: 10,
-                or: 6,
-                fmt: "jpeg".to_string(),
-                ok: 1,
-                kind: library::index::MediaKind::Image,
-            },
-            library::LibraryEntry {
-                p: r"D:\Pics\B.JPG".to_string(),
-                w: 2000,
-                h: 3000,
-                mt: 2,
-                sz: 20,
-                or: 1,
-                fmt: "jpeg".to_string(),
-                ok: 1,
-                kind: library::index::MediaKind::Image,
-            },
-        ];
-        let changed = update_entries_for_crop(
-            &mut entries,
-            "d:/pics/a.jpg",
-            1440,
-            2560,
-            "png",
-            123,
-            456,
-        );
-        assert_eq!(changed, 1);
-        assert_eq!((entries[0].w, entries[0].h), (1440, 2560));
-        assert_eq!(entries[0].or, 1, "裁出来的图已按视觉方向摆正，方向记录应为 1");
-        assert_eq!(entries[0].fmt, "png");
-        assert_eq!((entries[0].mt, entries[0].sz), (123, 456));
-        assert_eq!(
-            (entries[1].w, entries[1].h, entries[1].mt, entries[1].sz),
-            (2000, 3000, 2, 20),
-            "别的条目一个字段都不该动"
         );
     }
 }
