@@ -153,11 +153,11 @@ body {
 }
 
 .wwp-sidebar {
-  /* 宽度是量出来的，不是随手定的：品牌那一行 `WindowsWallPaper`（15px 半粗）
-   * 加上图标、间距与两侧内边距，在 196px 下正好顶到右边缘——真机上（WebView2
-   * 的字号/度量与无头浏览器不完全一致）末尾会被裁掉一点，用户报的就是这个。
-   * 232px 留出约 35px 余量；导航项一个字只有 16px 宽，也不会因此显得空。 */
-  flex: 0 0 232px;
+  /* 1.17.0 起宽度可调（拖动右侧分隔线，默认 164px，范围 120~320px）。
+   * 原先的 232px 是被品牌全名 `WindowsWallPaper` 撑出来的；现在品牌缩成
+   * `WWP`，164px 给导航项与缩写留足余量，又为右侧腾出约 68px。 */
+  position: relative;
+  flex: 0 0 auto;
   min-width: 0;
   display: flex;
   flex-direction: column;
@@ -165,6 +165,22 @@ body {
   padding: 14px 10px;
   background: var(--wwp-sidebar);
   border-right: 1px solid var(--wwp-border-soft);
+}
+
+/* 右侧边缘的拖动分隔线：一条几乎透明的细条，悬停/拖动时亮起来。 */
+.wwp-sidebar-resizer {
+  position: absolute;
+  top: 0;
+  right: -4px;
+  width: 8px;
+  height: 100%;
+  cursor: col-resize;
+  z-index: 5;
+  touch-action: none;
+}
+.wwp-sidebar-resizer:hover,
+.wwp-sidebar-resizer:active {
+  background: var(--wwp-accent-soft);
 }
 
 .wwp-brand {
@@ -175,6 +191,12 @@ body {
   font-weight: 650;
   letter-spacing: 0.2px;
   padding: 6px 10px 16px;
+}
+
+.wwp-brand-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* 品牌标记用的是软件自己的图标（scripts/make-icon.ps1 生成）。

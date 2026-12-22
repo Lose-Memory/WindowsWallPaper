@@ -119,6 +119,8 @@ export interface GeneralView {
    * 超过上限后，新放进一张就把最早进入的一条送进系统回收站（仍可还原）。
    */
   trashLimit: number;
+  /** 左侧导航栏宽度（CSS 像素，120 ~ 320，默认 164）。 */
+  sidebarWidth: number;
   /** 单击托盘图标做什么：`open-window` 或 `next-wallpaper`（后者双击打开主界面）。 */
   trayClickAction: string;
   // 后端的 [general] 里还有 interval_seconds / fit_mode / volume_percent /
@@ -477,6 +479,8 @@ export interface SettingsPatch {
   cleanupExpanded?: boolean;
   /** 软件回收站保留的条目上限；0 = 不限制。 */
   trashLimit?: number;
+  /** 左侧导航栏宽度（CSS 像素，120 ~ 320）。 */
+  sidebarWidth?: number;
   /** 单击托盘图标做什么：`open-window` | `next-wallpaper`。 */
   trayClickAction?: string;
   monitors?: Record<string, MonitorPatch>;

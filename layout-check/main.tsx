@@ -389,7 +389,7 @@ const fake: Record<string, unknown> = {
   startup_info: {
     // 假后端里唯一一处版本号：跟着 package.json 走，否则截图左下角
     // 会写着一个早就过去的版本，看图的人会以为自检跑的是旧构建。
-    version: "1.16.2",
+    version: "1.17.0",
     build: "2026-10-16",
     root: settingsInfo.dataRoot,
     rootSource: "program-dir",

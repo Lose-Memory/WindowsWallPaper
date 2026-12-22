@@ -344,6 +344,8 @@ pub struct GeneralView {
     pub cleanup_expanded: bool,
     /// 软件回收站保留的条目上限；0 = 不限制（默认）。
     pub trash_limit: u32,
+    /// 左侧导航栏宽度（CSS 像素，120 ~ 320）。
+    pub sidebar_width: u32,
     /// 单击托盘图标做什么：`open-window` 或 `next-wallpaper`。
     pub tray_click_action: String,
 }
@@ -533,6 +535,7 @@ pub fn settings_info(state: State<'_, AppState>) -> SettingsInfo {
             switch_playlists_hotkey: settings.general.switch_playlists_hotkey.clone(),
             cleanup_expanded: settings.general.cleanup_expanded,
             trash_limit: settings.general.trash_limit,
+            sidebar_width: wwp_core::config::clamp_sidebar_width(settings.general.sidebar_width),
             tray_click_action: settings.general.tray_click_action.as_str().to_string(),
         },
         monitors,
@@ -1438,6 +1441,8 @@ pub struct SettingsPatch {
     pub cleanup_expanded: Option<bool>,
     /// 软件回收站保留的条目上限；0 = 不限制。
     pub trash_limit: Option<u32>,
+    /// 左侧导航栏宽度（CSS 像素，后端会夹到 120 ~ 320）。
+    pub sidebar_width: Option<u32>,
     /// 单击托盘图标做什么：`open-window` | `next-wallpaper`。
     pub tray_click_action: Option<String>,
     /// 每屏修改：键是显示器名，值是只包含"要改的字段"的对象。
@@ -1805,6 +1810,10 @@ pub fn settings_update(state: State<'_, AppState>, patch: SettingsPatch) -> Resu
         // **把上限改小不会当场删旧条目**——逐出只发生在"新放进一张使数量超限"时
         // （见 `playback_delete_current`），这是用户 2026-12 明确的语义。
         settings.general.trash_limit = limit;
+    }
+    if let Some(width) = patch.sidebar_width {
+        // 纯界面偏好：只存下来，下次打开界面照这个宽度；不重建轮播、不碰壁纸。
+        settings.general.sidebar_width = wwp_core::config::clamp_sidebar_width(width);
     }
     if let Some(action) = &patch.tray_click_action {
         // 认不出的写法**拒绝保存**而不是退回默认值：这是一个"选一个"的设置项，

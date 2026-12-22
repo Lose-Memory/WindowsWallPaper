@@ -145,6 +145,51 @@ export function App() {
     );
   }
 
+  // 左侧栏宽度：取设置里的值（后端夹在 120~320），拖动时用本地值跟手，
+  // 松手后写回设置。拖动过程不逐像素写盘，避免反复重写 settings.toml。
+  const savedSidebarWidth = settings?.general.sidebarWidth ?? 164;
+  const [dragWidth, setDragWidth] = React.useState<number | null>(null);
+  const sidebarWidth = dragWidth ?? savedSidebarWidth;
+  const dragRef = React.useRef<{ startX: number; startWidth: number; width: number } | null>(null);
+
+  const onResizeDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    dragRef.current = { startX: event.clientX, startWidth: sidebarWidth, width: sidebarWidth };
+    setDragWidth(sidebarWidth);
+    event.currentTarget.setPointerCapture(event.pointerId);
+  };
+  const onResizeMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    const next = Math.min(320, Math.max(120, Math.round(drag.startWidth + event.clientX - drag.startX)));
+    drag.width = next;
+    setDragWidth(next);
+  };
+  const finishResize = (event: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    dragRef.current = null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    const next = drag.width;
+    if (next === savedSidebarWidth) {
+      setDragWidth(null);
+      return;
+    }
+    apiClient
+      .settingsUpdate({ sidebarWidth: next })
+      .then((saved) => {
+        setSettings(saved);
+        setDragWidth(null);
+      })
+      .catch((cause: unknown) => {
+        setDragWidth(null);
+        showToast(`保存侧栏宽度失败：${String(cause)}`, "error");
+      });
+  };
+
   if (!info || !settings) {
     return React.createElement("div", { className: "wwp-page" }, "正在加载…");
   }
@@ -154,7 +199,7 @@ export function App() {
     { className: "wwp-shell" },
     React.createElement(
       "aside",
-      { className: "wwp-sidebar" },
+      { className: "wwp-sidebar", style: { width: `${sidebarWidth}px` } },
       React.createElement(
         "div",
         { className: "wwp-brand" },
@@ -165,8 +210,22 @@ export function App() {
           alt: "",
           "aria-hidden": true,
         }),
-        "WindowsWallPaper",
+        // 品牌名缩写为 WWP（用户 1.17.0 的要求：给右侧内容腾空间）；
+        // 完整名称放在悬浮提示里，需要时仍能看到。
+        React.createElement("span", { className: "wwp-brand-name", title: "WindowsWallPaper" }, "WWP"),
       ),
+      // 右侧边缘的拖动条：拖动改宽度，松手保存。
+      React.createElement("div", {
+        className: "wwp-sidebar-resizer",
+        role: "separator",
+        "aria-orientation": "vertical",
+        "aria-label": "调整左侧栏宽度",
+        title: "拖动调整左侧栏宽度",
+        onPointerDown: onResizeDown,
+        onPointerMove: onResizeMove,
+        onPointerUp: finishResize,
+        onPointerCancel: finishResize,
+      }),
       PAGES.map((entry) =>
         React.createElement(
           "button",

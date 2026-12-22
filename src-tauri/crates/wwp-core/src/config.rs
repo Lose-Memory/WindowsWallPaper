@@ -270,6 +270,12 @@ pub struct General {
     /// 只在上限被新条目顶破时逐出：把上限改小不会当场删旧条目。
     #[serde(default = "default_trash_limit")]
     pub trash_limit: u32,
+    /// 左侧导航栏的宽度（CSS 像素）。1.17.0 起可由用户拖动右边缘调整。
+    ///
+    /// 与 `cleanup_expanded` 一样属于**纯界面偏好**：放在设置文件里是因为
+    /// 它必须跨重启记住，而设置文件永远不在清理清单里。读旧配置时缺失即取默认。
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: u32,
     /// 单击托盘图标做什么。见 [`TrayClickAction`]。
     ///
     /// 缺失时取默认值（[`General`] 的容器级 `#[serde(default)]` 会从
@@ -299,6 +305,23 @@ fn default_cleanup_expanded() -> bool {
 /// 上限由用户自己开（在回收站页设置）。
 fn default_trash_limit() -> u32 {
     0
+}
+
+/// 左侧导航栏默认宽度。品牌名缩成 `WWP` 之后不需要原来的 232px，
+/// 164px 给中文导航项与「WWP」留足余量，又比原先多出约 68px 内容区。
+pub const SIDEBAR_WIDTH_DEFAULT: u32 = 164;
+/// 左侧导航栏可调下限（太窄会把导航文字截掉）。
+pub const SIDEBAR_WIDTH_MIN: u32 = 120;
+/// 左侧导航栏可调上限（再宽就没有意义了）。
+pub const SIDEBAR_WIDTH_MAX: u32 = 320;
+
+fn default_sidebar_width() -> u32 {
+    SIDEBAR_WIDTH_DEFAULT
+}
+
+/// 把界面拖出来的侧栏宽度夹在允许范围内。纯函数，前后端用同一组常数。
+pub fn clamp_sidebar_width(width: u32) -> u32 {
+    width.clamp(SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX)
 }
 
 /// 默认的 NSFW 模式快捷键。
@@ -384,6 +407,7 @@ impl Default for General {
             switch_playlists_hotkey: default_switch_playlists_hotkey(),
             cleanup_expanded: default_cleanup_expanded(),
             trash_limit: default_trash_limit(),
+            sidebar_width: default_sidebar_width(),
             tray_click_action: TrayClickAction::default(),
         }
     }
@@ -903,6 +927,8 @@ const HEADER: &str = r#"# WindowsWallPaper 设置
 #   trash_limit       软件回收站保留的条目上限；0 = 不限制（默认）。
 #                     超过上限后，新放进一张就把**最早进入**的一条送进系统回收站
 #                     （仍可还原）。在回收站页设置。
+#   sidebar_width     左侧导航栏宽度（CSS 像素，120 ~ 320，默认 164）。
+#                     拖界面左侧栏右边缘调整，松手即保存。
 #   layer_mode        硬件渲染层的宿主窗口形态：toplevel | child（视频壁纸用，当前不启用）
 #   volume_percent    视频壁纸的音量，0 ~ 100（当前不启用）
 #   muted             是否静音（当前不启用）
@@ -1037,10 +1063,15 @@ fn render_toml(settings: &Settings) -> String {
         "cleanup_expanded = {}\n",
         settings.general.cleanup_expanded
     ));
-    // 软件回收站的条目上限（0 = 不限制）。写在 [general] 里的最后一个裸键。
+    // 软件回收站的条目上限（0 = 不限制）。
     out.push_str(&format!(
         "trash_limit = {}\n",
         settings.general.trash_limit
+    ));
+    // 左侧导航栏宽度（纯界面偏好，用户拖动后记住）。
+    out.push_str(&format!(
+        "sidebar_width = {}\n",
+        clamp_sidebar_width(settings.general.sidebar_width)
     ));
 
     for playlist in &settings.playlists {
@@ -1382,6 +1413,7 @@ mod tests {
         // 「清理程序目录」那张卡片折叠过：这个偏好必须记住（用户明确要求），
         // 否则每次进设置页它都重新展开，而那一次展开要盘一遍目录。
         settings.general.cleanup_expanded = false;
+        settings.general.sidebar_width = 208;
 
         settings.save(&path).unwrap();
         let text = fs::read_to_string(&path).unwrap();
@@ -1470,8 +1502,25 @@ mod tests {
             !back.general.cleanup_expanded,
             "「清理程序目录」展开过还是折叠过必须原样往返"
         );
+        assert_eq!(back.general.sidebar_width, 208, "侧栏宽度必须原样往返");
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sidebar_width_is_clamped_and_defaults_for_old_configs() {
+        // 允许范围内原样保留；超出范围的拖拽/手改值夹回边界，而不是让界面变成 0 宽。
+        assert_eq!(clamp_sidebar_width(120), 120);
+        assert_eq!(clamp_sidebar_width(180), 180);
+        assert_eq!(clamp_sidebar_width(320), 320);
+        assert_eq!(clamp_sidebar_width(0), 120);
+        assert_eq!(clamp_sidebar_width(9999), 320);
+        assert_eq!(General::default().sidebar_width, SIDEBAR_WIDTH_DEFAULT);
+
+        // 旧配置里没有 sidebar_width：必须能正常读进来并取默认值 164。
+        let old = "\n[general]\ninterval_seconds = 30\n";
+        let parsed: Settings = toml_edit::de::from_str(old).unwrap();
+        assert_eq!(parsed.general.sidebar_width, SIDEBAR_WIDTH_DEFAULT);
     }
 
     #[test]
