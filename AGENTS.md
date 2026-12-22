@@ -12,14 +12,14 @@
 
 | 文件 | 内容 | 行数 | 什么时候读 |
 |---|---|---|---|
-| **`AGENTS.md`**（本文件） | 状态、坑、约束、验证方法 | 3665 | **接手时先读这份** |
-| [CLAUDE.md](CLAUDE.md) | 快启动入口：常用命令、架构三层、硬约束缩编（指向 AGENTS.md） | 96 | **Claude Code 会话刚进来时读这份** |
-| [README.md](README.md) | 项目简介、快速开始、日常使用 | 80 | 要用这个软件 |
-| [TECHNICAL.md](TECHNICAL.md) | 构建、配置字段表、数据目录、命令行、实测与排查 | 894 | 要配置、构建或排查 |
-| [`docs/设计规格.md`](docs/设计规格.md) | 现行架构与设计决策 | 557 | 要改这个软件 |
-| [`docs/技术备忘.md`](docs/技术备忘.md) | 实测知识、视频管线、风险收敛结论、**「程序会不会自己退出」的取证** | 1302 | 遇到 Windows API 怪现象 / 想捡起视频 / **程序"自己退出"了** |
-| [`docs/index-jsonl.md`](docs/index-jsonl.md) | 扫描产出的索引文件里每个字段的含义 | 103 | 想直接打开索引看、或要写脚本处理它 |
-| [`docs/版本说明.md`](docs/版本说明.md) | 全部版本号 + 日期 + 一句话改进（版本史） | 64 | 想知道"哪个版本改了什么"、或**发布新版本时加一行** |
+| **`AGENTS.md`**（本文件） | 状态、坑、约束、验证方法 | 3818 | **接手时先读这份** |
+| [CLAUDE.md](CLAUDE.md) | 快启动入口：常用命令、架构三层、硬约束缩编（指向 AGENTS.md） | 107 | **Claude Code 会话刚进来时读这份** |
+| [README.md](README.md) | 项目简介、快速开始、日常使用 | 81 | 要用这个软件 |
+| [TECHNICAL.md](TECHNICAL.md) | 构建、配置字段表、数据目录、命令行、实测与排查 | 889 | 要配置、构建或排查 |
+| [`docs/设计规格.md`](docs/设计规格.md) | 现行架构与设计决策 | 556 | 要改这个软件 |
+| [`docs/技术备忘.md`](docs/技术备忘.md) | 实测知识、视频管线历史、风险收敛结论、**「程序会不会自己退出」的取证** | 1300 | 遇到 Windows API 怪现象 / 历史排查 / **程序"自己退出"了** |
+| [`docs/index-jsonl.md`](docs/index-jsonl.md) | 扫描产出的索引文件里每个字段的含义 | 101 | 想直接打开索引看、或要写脚本处理它 |
+| [`docs/版本说明.md`](docs/版本说明.md) | 全部版本号 + 日期 + 一句话改进（版本史） | 69 | 想知道"哪个版本改了什么"、或**发布新版本时加一行** |
 
 
 ### 这个文档体系是怎么来的
@@ -104,9 +104,9 @@
 **程序不会还原你的壁纸。** 关闭窗口、退出、停止轮播、崩溃之后重启——都不会把壁纸改回你原来的那张。
 这是用户的明确要求，原先那套"拍快照 → 退出时还原"的机制已整体删除。
 
-**当前只有图片。视频壁纸的界面、命令与外壳接线都已删除**；引擎里的实验模块
-（`desktop_layer` / `video` / `audio` / `engine::VideoPresenter`）保留但无任何调用，
-因此运行时不产生开销。详见第 8 节。
+**当前只有图片。** 视频壁纸的界面、命令、外壳接线与引擎代码（`desktop_layer` /
+`video` / `audio` / `com` / `video_size`）都已在 2.0.0 彻底删除；扫描把视频文件
+当作非图片忽略。详见第 8 节。
 
 ---
 
@@ -115,13 +115,13 @@
 | 项 | 值 |
 |---|---|
 | 分支 | **`main`（唯一分支）**。开源发布时重写过历史：旧的 112 个提交已删除，现在是一个全新的初始提交 |
-| 最新提交 | `2a1b3a9`（= 下方「最近几轮做了什么」的第一条，1.18.0） |
-| 提交总数 | 17（开源发布重写历史后的提交数） |
-| 测试 | **355 项通过**（外壳 45 + `wwp-core` 310） |
+| 最新提交 | `c4cc518`（= 下方「最近几轮做了什么」的第一条，2.0.0） |
+| 提交总数 | 20（开源发布重写历史后的提交数） |
+| 测试 | **318 项通过**（外壳 45 + `wwp-core` 273） |
 | 编译警告 | **0** |
 | 前端类型检查 | `bun run typecheck` 通过 |
-| 代码规模 | Rust 32938 行 / 47 文件；前端 9842 行 / 19 文件（另有 1 个图标 PNG） |
-| 跟踪文件 | 124 个（不含 `ref/`、`release/`、`node_modules/`） |
+| 代码规模 | Rust 28628 行 / 42 文件；前端 9738 行 / 19 文件（另有 1 个图标 PNG） |
+| 跟踪文件 | 119 个（不含 `ref/`、`release/`、`node_modules/`） |
 | 工作区 | 干净 |
 
 > **跟踪文件怎么数**：`git ls-files` 去掉 `ref/`、`release/`、`node_modules/` 三个前缀。
@@ -191,6 +191,14 @@ exe 被运行中的进程占着，复制会失败。替换后可以直接把它�
 ### 最近几轮做了什么
 
 ```
+c4cc518  2.0.0：代码审查与冗余清理。删除已无调用的视频实验模块
+          （audio / video / desktop_layer / com / video_size）、VideoPresenter、
+          视频分流、视频配置字段与对应 Windows feature；删除无人调用的 4 个命令
+          （library_list / library_stats / library_entries / log_path）与
+          scan-progress 事件、零散死函数、前端无用 API/CSS；视频文件不再进图库索引。
+          顺带修复每屏填充方式从未传给 sink（此前轮播永远 Fill）的问题。
+          318 项测试（45 + 273）；typecheck、check-layout 13 条判据、build-package 通过；
+          版本号 1.18.0 → 2.0.0。
 2a1b3a9  1.18.0：删掉 Crop 物理裁剪，改为 Reset 重置偏移；范围框蓝色细线、
           去掉鼠标拖动与点击缩略图设置，滚轮方向按屏幕朝向区分。
           （用户 1.17.0 的 Crop 裁剪弹窗与设置项彻底移除，见 §10.57。）
@@ -1041,7 +1049,7 @@ pwsh -File scripts\build-package.ps1
    但窗口里只显示 WebView2 的"无法访问此页"。必须用 `tauri build`
    （`build-package.ps1` 会做），脚本还会校验 bundle 名确实在 exe 里。
 2. **`wwp-core` 不允许依赖 `tauri`。** 这是刻意的设计约束，
-   有测试守着。引擎必须能无头测试——`tauri` 依赖会让 307 项测试
+   有测试守着。引擎必须能无头测试——`tauri` 依赖会让 273 项测试
    全部需要图形环境。
 3. **`emit()`（CLI 的输出）只在 stdout 是终端时打印。** release 构建没有
    控制台，因此**看 `logs\app.log`**，别看 stdout。
@@ -1092,7 +1100,7 @@ WindowsWallPaper/
 │           ├── config.rs      设置模型（libraries / general / playlists / monitors）★
 │           ├── engine.rs      build_plans + DesktopSink（解码、裁切、落盘、调接口）★
 │           ├── library/       exclude.rs / index.rs / probe.rs / scan.rs ★
-│           ├── playback/      mod.rs（到点取任务、每屏独立换纸、固定单图、每屏暂停）/ select.rs（只有随机，记最近 10 个名字）
+│           ├── playback/      mod.rs（到点取任务、每屏独立换纸、固定单图、每屏暂停）/ select.rs（固定序列：洗牌、一轮不重复）
 │           ├── wallpaper/     IDesktopWallpaper 封装 + 快照匹配
 │           ├── image_prep.rs  解码 / 按屏裁切 / 写 BMP（双缓冲目标）★
 │           ├── hotkey.rs      快捷键解析（纯函数，有测试）+ 五个快捷键的 id 与写法（`HotkeySpecs`）
@@ -1108,17 +1116,16 @@ WindowsWallPaper/
 │           ├── cleanup.rs     清理程序目录：列出/删除壁纸缓存、缩略图、日志、崩溃报告（§10.45）
 │           ├── offset.rs      每屏每图的取景偏移（data/image-offsets.json）、Reset 删除与 Fill 可见区域（§10.57）
 │           ├── base64.rs      手写的最小 base64（只为把缩略图塞进 data: URL，不引依赖）
-│           ├── video.rs / audio.rs / desktop_layer.rs  历史实验模块，**已无人调用**
-│           └── com.rs / error.rs / logfile.rs / monitors.rs / environment.rs
+│           └── error.rs / logfile.rs / monitors.rs / environment.rs / desktop.rs / info.rs
 ├── clean-cache.ps1            一键清理项目过程缓存（构建产物 / 运行时缓存 / 临时数据）；
 │                              **不动**源码、config\、data\index\、回收站与 ref\（见 TECHNICAL.md「辅助脚本」）
 ├── clean-cache.bat            双击即跑上面那个脚本（pwsh 7 优先、退回系统 5.1），参数原样转发
 ├── scripts/                  13 个 PowerShell 脚本（含 make-icon.ps1：换图标，见第 16 节；
 │                              check-layout.ps1：排版自检，见 §9 第 1 条）
 ├── docs/
-│   ├── 设计规格.md            现行架构与设计决策（555 行）
-│   ├── 技术备忘.md            实测知识、视频管线、风险收敛结论（1302 行）
-│   └── index-jsonl.md        索引文件字段说明（103 行）
+│   ├── 设计规格.md            现行架构与设计决策（556 行）
+│   ├── 技术备忘.md            实测知识、视频管线历史、风险收敛结论（1300 行）
+│   └── index-jsonl.md        索引文件字段说明（101 行）
 ├── ref/                      只读参考项目，不入库，不参与构建（105 MB）
 ├── README.md                 项目简介与快速开始
 ├── TECHNICAL.md              构建、配置、数据目录、命令行与排查
@@ -1190,8 +1197,7 @@ WindowsWallPaper/
 `startup_info` / `log_error` / `log_debug` / `copy_text` / `open_folder` / `reveal_file` / `open_file` /
 `pick_folder` / `pick_image` /
 `library_folder_tree` / `library_scan` / `library_scan_all` / `library_cancel_scan` / `library_scan_status` /
-`library_stats` / `library_entries` / `library_list` / `log_path` / `window_metrics` /
-`wallpaper_thumbnail` /
+`window_metrics` / `wallpaper_thumbnail` /
 `wallpaper_offset_get` / `wallpaper_offset_set` / `wallpaper_offset_reset` /
 `settings_info` / `settings_update` / `settings_reload` / `playback_status` /
 `playback_start` / `playback_control` / `playback_screen_pause` / `playback_nsfw` /
@@ -1208,7 +1214,7 @@ WindowsWallPaper/
 
 ```
 src-tauri$ cargo test --workspace
-  → 外壳 45 项 + wwp-core 310 项 = 355 项
+  → 外壳 45 项 + wwp-core 273 项 = 318 项
 ```
 
 `wwp-core` 的测试是**无头**的（不依赖 tauri、不碰真实壁纸），
@@ -1218,7 +1224,7 @@ src-tauri$ cargo test --workspace
 
 ```
 bun run typecheck     # 必须通过
-# 界面排版与"接线"的客观自检（八条判据 + 六个页面截图）
+# 界面排版与"接线"的客观自检（十三条判据 + 六个页面截图）
 pwsh -File scripts\check-layout.ps1
 ```
 
@@ -1831,34 +1837,33 @@ fn set_due(playback: &Playback, name: &str, due: Instant) { … }
 
 ---
 
-## 8. 视频壁纸：功能已删除，引擎里的实验代码留着
+## 8. 视频壁纸：2.0.0 已彻底删除
 
-视频需要在每块屏上创建一层铺满的**不透明**宿主窗口来画帧
-（`desktop_layer.rs`，DirectComposition）。图片壁纸由系统渲染，
-完全不需要它。
+视频曾在每块屏上创建一层铺满的**不透明**宿主窗口来画帧
+（DirectComposition）。图片壁纸由系统渲染，完全不需要它；一旦建出那层窗口，
+会盖住系统壁纸——用户看到一片灰色。项目最初就踩过这个坑：
+`playback_start` 无条件挂载桌面层，表现为"壁纸变灰、停止时闪一下"。
 
-**一旦为了视频无条件建出那层窗口，它会盖住系统壁纸——用户看到一片灰色。**
-项目最初就踩过这个坑：`playback_start` 无条件挂载桌面层，
-表现为"壁纸变灰、停止时闪一下"。
-
-现在的状态是**彻底删掉**：
+**2.0.0 起下列内容全部删除**（用户明确表示以后不会考虑视频壁纸）：
 
 - 外壳侧：`video_host.rs`、`video_player.rs`、`PlaybackManager` 里的
-  `layer` / `video_host` 槽位与 `ensure_layer` / `release_layer` /
-  `prepare_audio` 等方法、三条音频命令（音量/静音/查询）、
-  以及 `playback_start` / `playback_stop` 里的挂载与卸载；
+  `layer` / `video_host` 槽位与相关方法、音频命令、`playback_start` /
+  `playback_stop` 里的挂载与卸载；
 - CLI：`--probe-video`、`--test-video-frame`、`--dump-frame`、`--play-video`、
   `--test-mixed-playback`、`--test-desktop-layer`、`--layer-report`、
   `--layer-mode`、`--probe-audio`、`--probe-audio-decode`；
-- 配置里 `layer_mode` / `volume_percent` / `muted` / `video_enabled`
-  四个字段**保留但不再生效**：删掉它们会让手上有旧配置的用户
-  整份设置解析失败（图库、每屏筛选、排除规则一起丢），代价远大于留几个死字段。
+- 引擎：`desktop_layer.rs`、`video.rs`、`audio.rs`、`com.rs`、`video_size.rs`、
+  `engine::VideoPresenter` / `NoVideoPresenter` / `DesktopSink::with_video`、
+  `DesktopSink` 的视频分流，以及依赖的 Direct3D / DirectComposition / Media 系列
+  Windows feature；
+- 配置：`layer_mode` / `volume_percent` / `muted` / `video_enabled` 四个字段
+  连同 `LayerModeSetting` 一并删除。旧配置里的这些键会被 serde 静默忽略
+  （有测试守着），不影响其它字段；
+- 扫描：视频扩展名不再进入候选（与 `.txt` 一样计入 `files_ignored`），
+  `IndexStats.videos` 删除；旧索引里的 `kind = "video"` 条目仍读得进来，
+  但在候选阶段被排除。
 
-`wwp-core` 里的 `desktop_layer.rs`、`video.rs`、`audio.rs`、
-`engine::VideoPresenter` 与 `DesktopSink::with_video` **保留**（它们有测试、
-也记录了当年的实测结论），但已经没有任何调用点，
-因此**运行时不产生任何开销**。想重新捡起来，从这里开始读：
-`docs/技术备忘.md` 第 3 节（视频管线）。
+当年的完整实测记录保留在 `docs/技术备忘.md` 第 3 节（仅作历史参考）。
 
 图片模式下验证"没有东西盖住桌面"的办法：
 
@@ -3622,7 +3627,7 @@ B（退出 NSFW 之后）：两块屏的当前与预告**与 A 逐字相同**
 4. **交付时清掉测试内容。** 配置里不留测试播放列表、不留测试索引。
 5. **界面不要堆文字。** 说明一律走悬浮提示（`Tooltip.tsx`），而且只写具体含义、
    不写原理；页面上除必要的短提示与状态，不常驻解释性文字（见 §10.22）。
-6. **不做视频壁纸。** 界面、命令与外壳接线都已删除；引擎里的实验代码保留但无人调用（见第 8 节）。用户明确表示以后也不会考虑加入视频壁纸。
+6. **不做视频壁纸。** 界面、命令、外壳接线与引擎代码都已在 2.0.0 彻底删除（见第 8 节）。用户明确表示以后也不会考虑加入视频壁纸。
 7. **用户会 C 和 Python，不熟 Rust。** 解释用架构与设计语言，
    不要堆 Rust 术语。
 8. **可以随时 git 提交**，每步有意义的改动都提交，提交信息写清"为什么"。
@@ -3741,11 +3746,12 @@ B（退出 NSFW 之后）：两块屏的当前与预告**与 A 逐字相同**
 
 改完之后顺手把第 2 节的数字刷新一遍（提交号、测试数、代码行数）。
 
-**当前版本 1.18.0**（2026-12-22）：按用户要求彻底删除 1.17.0 的 Crop 物理裁剪
-与「点击预览图」设置，每屏 Crop 改为 Reset（重置当前壁纸在该屏的取景偏移并删记录）；
-范围框改蓝色细实线、取消鼠标拖动，滚轮方向按横竖屏区分；缩略图点击统一打开图像，
-路径行左键定位/右键复制文件名。按"加功能/界面调整 → 次版本 +1"从 1.17.0 升上来
-（详见 §10.57）。
+**当前版本 2.0.0**（2026-12-22）：代码冗余清理 + 修复填充方式未传给 sink 的问题：
+删除已无调用的视频实验模块（`audio` / `video` / `desktop_layer` / `com` / `video_size`）
+及其引擎分流、配置字段与 Windows feature；删除无人调用的 4 个命令（`library_list` /
+`library_stats` / `library_entries` / `log_path`）、死函数、`scan-progress` 事件与
+前端无用 API/CSS；每屏的填充方式现在真正随 `WallpaperSink::apply` 传入（此前
+`fits` 表从未被写入，轮播永远退化成 Fill）。按用户指定升主版本 1.18.0 → 2.0.0。
 历次版本与日期见 [`docs/版本说明.md`](docs/版本说明.md)——**那里是版本史的唯一出处**，
 本节只讲规矩与步长。
 
