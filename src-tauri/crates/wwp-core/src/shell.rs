@@ -36,26 +36,35 @@ use std::path::Path;
 /// 与这里的 `CoUninitialize` 正好抵消），MTA 线程则返回
 /// `RPC_E_CHANGED_MODE`——那种情况下 COM 是可用的，我们只是不该去配对收尾。
 #[cfg(windows)]
-struct ComGuard {
+pub(crate) struct ComGuard {
     /// 真的由本次调用建立单元时才需要配对 `CoUninitialize`。
     should_uninitialize: bool,
 }
 
 #[cfg(windows)]
 impl ComGuard {
-    fn new() -> Self {
-        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    fn with_mode(mode: windows::Win32::System::Com::COINIT) -> Self {
+        use windows::Win32::System::Com::CoInitializeEx;
 
         // SAFETY: 单参数 COM 调用，无指针参数。
-        let result = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let result = unsafe { CoInitializeEx(None, mode) };
         let hr = result.0;
         // S_OK 表示这次调用建立了单元，S_FALSE 表示本线程已经有单元（两者都要配对
-        // 收尾）；RPC_E_CHANGED_MODE 表示本线程已是 MTA——COM 能用，但不归我们收尾。
+        // 收尾）；RPC_E_CHANGED_MODE 表示本线程已是另一种单元——COM 能用，但不归我们收尾。
         const S_OK: i32 = 0;
         const S_FALSE: i32 = 1;
         Self {
             should_uninitialize: hr == S_OK || hr == S_FALSE,
         }
+    }
+
+    pub(crate) fn new() -> Self {
+        Self::with_mode(windows::Win32::System::Com::COINIT_APARTMENTTHREADED)
+    }
+
+    /// 后台线程用的 MTA 版本（缩略图解码在阻塞线程池上跑，不需要消息循环）。
+    pub(crate) fn new_mta() -> Self {
+        Self::with_mode(windows::Win32::System::Com::COINIT_MULTITHREADED)
     }
 }
 

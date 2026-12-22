@@ -1,6 +1,6 @@
 [package]
 name = "wwp-core"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 description = "WindowsWallPaper 引擎：路径、配置、索引、壁纸呈现。不依赖 tauri，可无窗口测试。"
 
@@ -34,6 +34,11 @@ version = "0.25"
 default-features = false
 features = ["jpeg", "png", "bmp", "webp"]
 
+# 缩略图按行流式解码 PNG：逐行读、边读边缩小，不把整张大图放进内存。
+# 这个 crate 本来就被 image 依赖（版本相同），因此不是新引入的依赖。
+[dependencies.png]
+version = "0.18"
+
 # SIMD 重采样。参考项目实测：标量版重采样会让程序比它替代掉的 Python 还慢。
 # 壁纸是"放大到全屏"的操作，重采样就是这条路径上最热的环节。
 [dependencies.fast_image_resize]
@@ -50,6 +55,9 @@ features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    # WIC（Windows 自带的图像解码器）的 JPEG 缩放解码：缩略图直接按
+    # 1/2、1/4、1/8 档位解码，不把整张原图放进内存。
+    "Win32_Graphics_Imaging",
     # 全局快捷键：RegisterHotKey / UnregisterHotKey 在 Input\KeyboardAndMouse 下。
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_HiDpi",
