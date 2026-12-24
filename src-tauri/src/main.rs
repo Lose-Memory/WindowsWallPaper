@@ -385,6 +385,7 @@ fn main() {
             commands::playback_previous_screen,
             commands::playback_nsfw,
             commands::playback_delete_current,
+            commands::playback_delete_next,
             commands::trash_info,
             commands::trash_open,
             commands::trash_open_item,

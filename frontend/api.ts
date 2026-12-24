@@ -728,6 +728,15 @@ export const api = {
    */
   playbackDeleteCurrent: (monitorName: string) =>
     invoke<DeleteReport>("playback_delete_current", { monitorName }),
+  /**
+   * 删除这块屏**预览里的「下一张」**（右键 Delete，2.2.0）。
+   *
+   * 与 `playbackDeleteCurrent` 完全相同地移进软件回收站并改索引，但**不换纸**：
+   * 当前壁纸、倒计时、「已切换次数」都不变，只是「下一张」变成后面的那张。
+   * 没有独立的「下一张」时后端会报错（不会退化成删当前）。
+   */
+  playbackDeleteNext: (monitorName: string) =>
+    invoke<DeleteReport>("playback_delete_next", { monitorName }),
 
   /** 软件回收站的规模（设置页显示"里面有 N 项 / X MB"）。 */
   trashInfo: () => invoke<TrashInfo>("trash_info"),

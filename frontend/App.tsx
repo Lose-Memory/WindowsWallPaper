@@ -72,6 +72,20 @@ export function App() {
     };
   }, []);
 
+  // 屏蔽 WebView2 自带的右键菜单（用户 2026-12 的要求："界面右键会出现一些很
+  // 奇怪的菜单……框架自带的那些菜单都不要"）。浏览器默认的「重新加载 / 另存为 /
+  // 检查」不属于这个程序；程序自己用到的右键（播放页点路径复制文件名、
+  // Delete 删下一张）都挂在组件自己的 `onContextMenu` 上——`preventDefault()`
+  // 只取消默认动作、不阻止事件传播，所以它们照常工作。
+  //
+  // 用捕获阶段挂在 window 上：即使以后某个组件在自身处理里调用了
+  // `stopPropagation()`，这条仍然先执行，默认菜单不会漏出来。
+  React.useEffect(() => {
+    const suppress = (event: MouseEvent) => event.preventDefault();
+    window.addEventListener("contextmenu", suppress, { capture: true });
+    return () => window.removeEventListener("contextmenu", suppress, { capture: true });
+  }, []);
+
   // 窗口被从隐藏/最小化叫到前台时，**切回播放页**。
   //
   // 用户 2026-10 的要求："当我使用快捷键唤起主页面时，默认把页面调到播放页，

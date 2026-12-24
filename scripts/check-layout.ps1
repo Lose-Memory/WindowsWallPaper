@@ -228,6 +228,19 @@ if ($delete -notmatch 'DELETE_BUTTON_FOUND=true' -or $delete -notmatch 'DELETE_E
 if ($delete -notmatch 'TOAST=已把') {
     $failures += "点了按钮没有弹出后端返回的提示：$delete"
 }
+# 2.2.0：框架自带的右键菜单必须被全局屏蔽；右键 Delete = 只删「下一张」。
+if ($delete -notmatch 'DEFAULT_CTX_PREVENTED=true') {
+    $failures += "页面空白处右键没有被全局拦截（WebView2 自带菜单会弹出来）：$delete"
+}
+if ($delete -notmatch 'DELETE_NEXT_CALLS=1') {
+    $failures += "右键 Delete 没有（或多次）调用 playback_delete_next：$delete"
+}
+if ($delete -notmatch 'DELETE_NEXT_MONITOR_OK=true') {
+    $failures += "右键 Delete 带的不是被点那块屏的显示器名：$delete"
+}
+if ($delete -notmatch 'DELETE_NEXT_TOAST=已把下一张') {
+    $failures += "右键 Delete 之后没有弹出后端返回的提示：$delete"
+}
 
 # --- 判据 4：回收站相册页的接线 -------------------------------------------
 Write-Step '判据 4：回收站相册页'

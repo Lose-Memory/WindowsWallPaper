@@ -1152,6 +1152,43 @@ impl Playback {
         touched
     }
 
+    /// 「删除下一张」的后半截：把刚被删掉的那张图从**所有屏**的候选里移出去。
+    ///
+    /// 与 [`Playback::forget_candidate_everywhere`] 是同一套 `Selector::forget`
+    /// 语义（位置不动、原先占着的位置接住后一张），区别只在返回值：
+    ///
+    /// - 通常被删的是这块屏「下一张」预告的那张（位置在当前之后）→ 当前这张
+    ///   与倒计时都不动，返回 `None`；
+    /// - 但存在一个很小的时间窗：界面预览还是"下一张"，调度线程却已经到点把
+    ///   选择器前移到了它身上（正在解码 / 刚设上屏）。这时删掉它等于删掉了
+    ///   **当前槽位**，返回 `Some(接住的新当前)`——调用方要和删当前壁纸一样把
+    ///   这张设上去，不能继续显示一张已经进了回收站的图。
+    ///
+    /// 固定单图的屏没有"下一张"，一律返回 `None`。
+    pub fn forget_next(&self, monitor_name: &str, path: &str) -> Option<String> {
+        let was_current = self
+            .peek_current(monitor_name)
+            .map(|current| current == path)
+            .unwrap_or(false);
+        self.forget_candidate_everywhere(path);
+        if was_current {
+            self.peek_current(monitor_name)
+        } else {
+            None
+        }
+    }
+
+    /// 这块屏选择器**当前槽位**上的那张（与 [`Playback::current_of`] 不同：
+    /// 后者是已经画到屏幕上的那张）。只在"到点换纸正在解码"的窗口里两者不同。
+    fn peek_current(&self, monitor_name: &str) -> Option<String> {
+        let screen = self.find(monitor_name)?;
+        if screen.plan.is_static_image() {
+            return None;
+        }
+        let selector = screen.selector.lock().unwrap_or_else(|e| e.into_inner());
+        selector.current().map(|entry| entry.p.clone())
+    }
+
     /// 把一张图移出某块屏的候选（用户把它删掉了）。
     ///
     /// 返回是否真的移掉了（那张图本来就不在这块屏的候选里时为 `false`）。
@@ -2852,6 +2889,66 @@ mod tests {
         let after = playback.states();
         assert_eq!(after[1].candidate_count, 2, "b 屏候选一张不少");
         assert_eq!(after[1].next, b_before, "b 屏的预告不许变");
+    }
+
+    #[test]
+    fn forgetting_the_next_image_leaves_the_current_and_timer_untouched() {
+        // 「删除下一张」的核心语义：只把预告的那张移出候选——当前壁纸、
+        // 倒计时与「已切换次数」都不动，预览的「下一张」变成后面的那张。
+        let (sink, sink_trait) = RecordingSink::new();
+        let playback = Playback::new(vec![plan_of(
+            "screen-a",
+            3600,
+            &[
+                "C:/pics/a_1.jpg",
+                "C:/pics/a_2.jpg",
+                "C:/pics/a_3.jpg",
+                "C:/pics/a_4.jpg",
+            ],
+        )]);
+        playback.next_on("screen-a", &sink_trait);
+        let before = playback.states().remove(0);
+        let current = before.current.clone().unwrap();
+        let next = before.next.clone().unwrap();
+        assert_ne!(current, next);
+        let applied_before = sink.applied_files().len();
+        let due_before = due_of(&playback, "screen-a");
+
+        let replacement = playback.forget_next("screen-a", &next);
+        assert_eq!(replacement, None, "删的是预告、不是当前槽位，不该要求换纸");
+        assert_eq!(sink.applied_files().len(), applied_before, "不许有任何换纸");
+        let after = playback.states().remove(0);
+        assert_eq!(after.current.as_deref(), Some(current.as_str()), "当前这张不变");
+        assert_eq!(after.candidate_count, 3, "候选少一张");
+        assert_ne!(after.next.as_deref(), Some(next.as_str()), "被删的那张不再是下一张");
+        assert_ne!(after.next.as_deref(), Some(current.as_str()), "下一张不该退化成当前");
+        assert_eq!(after.changes, before.changes, "已切换次数不变");
+        assert_eq!(due_of(&playback, "screen-a"), due_before, "倒计时不动");
+    }
+
+    #[test]
+    fn forgetting_the_next_image_that_already_became_current_reports_the_replacement() {
+        // 竞态窗口：界面预览还是「下一张」，但到点换纸已经让选择器前移到了它身上。
+        // 此时删掉它等于删掉当前槽位——`forget_next` 必须把接住的新当前交出来，
+        // 调用方（调度线程）才会把屏幕换到那张，而不是继续显示一个进回收站的路径。
+        let (_sink, sink_trait) = RecordingSink::new();
+        let playback = Playback::new(vec![plan_of(
+            "screen-a",
+            3600,
+            &["C:/pics/a_1.jpg", "C:/pics/a_2.jpg", "C:/pics/a_3.jpg"],
+        )]);
+        playback.next_on("screen-a", &sink_trait);
+        let slot_current = playback.current_of("screen-a").unwrap();
+        let next_before = playback.states()[0].next.clone().unwrap();
+
+        let replacement = playback.forget_next("screen-a", &slot_current);
+        assert_eq!(
+            replacement.as_deref(),
+            Some(next_before.as_str()),
+            "删掉已上位的当前槽位后，接住的应当正是原先预告的那张"
+        );
+        assert_eq!(playback.peek_current("screen-a"), replacement);
+        assert_eq!(playback.states()[0].candidate_count, 2);
     }
 
     #[test]

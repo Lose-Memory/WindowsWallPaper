@@ -57,6 +57,13 @@ pub enum PlaybackCommand {
     /// 因为那两步很快且失败必须立刻告诉用户；这一步要动 [`Playback`] 与解码，
     /// 只能在调度线程里做。
     ForgetAndNext { monitor_name: String, path: String },
+    /// 「删除下一张」的后半截：把已经移进回收站的那张图移出**所有屏**的候选，
+    /// 但**不换纸、不动倒计时**（当前显示的那张与计时一个字都不变）。
+    ///
+    /// 例外只有一个：指令到达前恰好到点换纸、选择器已经前移到了要删的这张身上
+    /// （它成了当前槽位）。此时引擎的 `forget_next` 会把接住的新当前交出来，
+    /// 这里像 `ForgetAndNext` 一样把它设上屏。
+    ForgetNext { monitor_name: String, path: String },
     /// 按最新取景偏移重画某块屏的当前壁纸（滚轮调预览框时用）。
     /// 不换图、不动倒计时与「已切换几次」，只是重新裁切同一张源图。
     RepositionCurrent { monitor_name: String },
@@ -457,9 +464,31 @@ impl PlaybackManager {
             .map(|(_, path)| path)
     }
 
+    /// 某块屏**预览里的「下一张」**是哪张（调度线程最近发布的快照）。
+    ///
+    /// 「删除下一张」靠它拿到要移走的那张。名字按**大小写不敏感**匹配，理由与
+    /// [`PlaybackManager::shown_for`] 相同。调度线程不在跑 / 这块屏没有下一张时
+    /// 返回 `None`。
+    pub fn next_for(&self, monitor_name: &str) -> Option<String> {
+        self.screens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|state| state.monitor_name.eq_ignore_ascii_case(monitor_name))
+            .and_then(|state| state.next.clone())
+    }
+
     /// 让调度线程把某张图移出候选并立刻换下一张（「删除当前壁纸」的后半截）。
     pub fn forget_and_next(&self, monitor_name: &str, path: &str) -> Result<(), String> {
         self.send(PlaybackCommand::ForgetAndNext {
+            monitor_name: monitor_name.to_string(),
+            path: path.to_string(),
+        })
+    }
+
+    /// 让调度线程把「下一张」移出所有屏的候选，**不换纸**（「删除下一张」的后半截）。
+    pub fn forget_next(&self, monitor_name: &str, path: &str) -> Result<(), String> {
+        self.send(PlaybackCommand::ForgetNext {
             monitor_name: monitor_name.to_string(),
             path: path.to_string(),
         })
@@ -1693,6 +1722,31 @@ fn run_manager(
                 // 换完立刻把新状态发布出去，界面不必等下一轮。
                 *shared.screens.lock().unwrap_or_else(|e| e.into_inner()) = playback.states();
             }
+            Some(PlaybackCommand::ForgetNext { monitor_name, path }) => {
+                // 「删除下一张」：通常只把它移出所有屏的候选，屏幕当前这张、
+                // 倒计时与「已切换次数」一个字都不动。
+                //
+                // 例外：指令到达前恰好到点换纸、选择器已经前移到它身上时，
+                // `forget_next` 会把接住的新当前交出来——那就和删当前壁纸一样
+                // 设上屏，不能让屏幕继续显示一张已经进了回收站的图。
+                let replacement = playback.forget_next(&monitor_name, &path);
+                if let Some(new_current) = replacement {
+                    log::info!(
+                        "{monitor_name}：要删的下一张已成为当前，改换上「{new_current}」"
+                    );
+                    {
+                        let mut shown =
+                            shared.shown.lock().unwrap_or_else(|e| e.into_inner());
+                        shown.retain(|name, value| {
+                            !(name.eq_ignore_ascii_case(&monitor_name)
+                                && value.eq_ignore_ascii_case(&path))
+                        });
+                    }
+                    let outcome = playback.apply_current(&monitor_name, &sink);
+                    log_outcomes(&[(monitor_name.clone(), outcome)]);
+                }
+                *shared.screens.lock().unwrap_or_else(|e| e.into_inner()) = playback.states();
+            }
             Some(PlaybackCommand::ReplacePlans { plans }) => {
                 // **只重建、只换纸那些计划真的变了的屏。**
                 //
@@ -2013,6 +2067,24 @@ mod tests {
 
         // 不在任何屏里的路径：无事发生。
         assert_eq!(manager.purge_path_from_plans("C:/pics/不存在.jpg"), 0);
+    }
+
+    #[test]
+    fn next_for_finds_the_previewed_next_regardless_of_name_case() {
+        // 「删除下一张」先要问"这块屏的下一张是哪张"。快照里的名字从界面绕了
+        // 一圈 JSON 回来，大小写不敏感匹配同样是这一层的责任（与 shown_for 同）。
+        let manager = PlaybackManager::new();
+        assert_eq!(manager.next_for(r"\\.\DISPLAY1"), None, "还没有状态就是没有");
+        *manager.screens.lock().unwrap_or_else(|e| e.into_inner()) = vec![screen_state(
+            r"\\.\DISPLAY1",
+            Some("C:/pics/a.png"),
+            Some("C:/pics/b.png"),
+        )];
+        assert_eq!(
+            manager.next_for(r"\\.\display1").as_deref(),
+            Some("C:/pics/b.png")
+        );
+        assert_eq!(manager.next_for(r"\\.\DISPLAY2"), None);
     }
 
     /// 一块屏的运行时状态快照（只填测试关心的那几个字段）。

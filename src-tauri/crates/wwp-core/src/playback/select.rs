@@ -618,6 +618,30 @@ mod tests {
     }
 
     #[test]
+    fn deleting_the_previewed_next_at_the_round_boundary_promotes_the_next_round() {
+        // 正落在这一轮最后一张上：预告的「下一张」是预先洗好的下一轮第一张。
+        // 删掉它之后，预告变成下一轮的第二张，而当前这张不动。
+        let mut selector = Selector::new_with_seed(entries(4), 6);
+        play(&mut selector, 4);
+        let current = selector.current().unwrap().p.clone();
+        let previewed = selector.peek_next().unwrap().p.clone();
+        assert_ne!(current, previewed);
+
+        assert!(selector.forget(&previewed));
+        assert_eq!(selector.current().unwrap().p, current, "当前那张不动");
+        assert_ne!(
+            selector.peek_next().unwrap().p,
+            previewed,
+            "被删的那张不再是下一张"
+        );
+        assert_eq!(
+            selector.peek_next().map(|entry| entry.p.clone()),
+            selector.next().map(|entry| entry.p.clone()),
+            "删除之后的预告必须与真正换上的同一张"
+        );
+    }
+
+    #[test]
     fn forgetting_everything_leaves_an_empty_selector() {
         let mut selector = Selector::new_with_seed(entries(3), 1);
         for i in 0..3 {

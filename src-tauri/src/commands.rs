@@ -2475,39 +2475,10 @@ pub fn playback_delete_current(
 
     // 4) 回收站数量上限（用户 2026-12 的要求）：新放进一张之后若超过上限，
     //    把**最早进入**的逐出到系统回收站（仍可从桌面回收站还原），直到不超。
-    //    上限为 0 表示不限制（默认）。
-    //    逐出用的是与相册页「删除」同一段逻辑（`trash.discard`），因此语义一致。
+    //    上限为 0 表示不限制（默认）。与删下一张共用同一段（语义必须一致）。
     let limit = state.settings().general.trash_limit;
-    let mut evicted: u32 = 0;
-    if limit > 0 {
-        loop {
-            let items = trash.items();
-            let over = items.len().saturating_sub(limit as usize);
-            if over == 0 {
-                break;
-            }
-            // `items` 按"新的在前"排，因此最老的一条在列表末尾。
-            let Some(oldest) = items.last() else { break };
-            match trash.discard(&oldest.id) {
-                Ok(()) => {
-                    evicted += 1;
-                    log::info!(
-                        "回收站已达上限 {limit}：已把最早一条「{}」送进系统回收站",
-                        oldest.name
-                    );
-                }
-                Err(error) => {
-                    log::warn!("回收站上限：未能逐出最早条目（{error}），停止逐出");
-                    break;
-                }
-            }
-        }
-    }
-    let limit_note = if evicted > 0 {
-        format!("；回收站已达上限 {limit}，把最早的 {evicted} 条送进了系统回收站")
-    } else {
-        String::new()
-    };
+    let evicted = enforce_trash_limit(&trash, limit);
+    let limit_note = trash_limit_note(limit, evicted);
 
     let file_name = std::path::Path::new(&current)
         .file_name()
@@ -2528,6 +2499,133 @@ pub fn playback_delete_current(
         index_updated: index_note.is_empty(),
         status: state.playback.status(),
     })
+}
+
+/// 删除这块屏的「下一张」：只把预览里那张下一张移进软件回收站，当前壁纸不换。
+///
+/// 与 [`playback_delete_current`] 的三步相同（移文件 → 改索引 → 通知调度线程），
+/// 区别在最后一步：调度线程只把它移出**所有屏**的候选，**不换纸、不动倒计时**。
+/// 因此界面上的「下一张」变成原来的第三张，而当前这张、已切换次数与计时都不变。
+///
+/// 没有独立的「下一张」时（候选只剩当前这一张，或轮播没在运行）直接报错、
+/// 不删任何东西——不会退化成删当前。
+#[tauri::command]
+pub fn playback_delete_next(
+    state: State<'_, AppState>,
+    monitor_name: String,
+) -> Result<DeleteReport, String> {
+    let name = monitor_name.trim().to_string();
+    if name.is_empty() {
+        return Err("没指定要删除哪块屏的壁纸".to_string());
+    }
+
+    let Some(current) = state.playback.shown_for(&name) else {
+        return Err("这块屏还没有显示过任何图片，没有可删除的壁纸".to_string());
+    };
+    let Some(next) = state.playback.next_for(&name) else {
+        return Err("当前没有「下一张」可删（轮播没在运行，或只剩当前这一张）".to_string());
+    };
+    // 候选只剩这一张时 `peek_next` 会返回当前这张本身（新一轮里还是它）——
+    // 那不是"下一张"，右键不该把它当成当前删掉。
+    if wwp_core::library::exclude::normalize(&next)
+        == wwp_core::library::exclude::normalize(&current)
+    {
+        return Err("当前没有独立的「下一张」可删（只剩当前这一张）".to_string());
+    }
+    log::info!("收到「删除下一张」请求：{name} -> {next}");
+
+    // 1) 移进软件回收站（与删当前同一套条目，原位置照常记着，可从相册页恢复）。
+    let trash = trash_of(&state);
+    let stored = trash.store(std::path::Path::new(&next))?;
+
+    // 2) 从图库索引里删掉它，并同步外壳的播放计划（与删当前同一条理由）。
+    let index_note = match remove_from_index(&state, &next) {
+        Ok(()) => {
+            state.playback.purge_path_from_plans(&next);
+            String::new()
+        }
+        Err(note) => {
+            log::warn!("删除下一张：索引未同步（{note}）");
+            format!("；索引未同步（{note}）")
+        }
+    };
+
+    // 3) 让调度线程把它移出所有屏的候选——不换纸。
+    let forgotten = match state.playback.forget_next(&name, &next) {
+        Ok(()) => true,
+        Err(error) => {
+            log::warn!("删除下一张：轮播没在运行，无法更新预览（{error}）");
+            false
+        }
+    };
+
+    // 4) 回收站数量上限（与删当前同一段逻辑）。
+    let limit = state.settings().general.trash_limit;
+    let evicted = enforce_trash_limit(&trash, limit);
+    let limit_note = trash_limit_note(limit, evicted);
+
+    let file_name = std::path::Path::new(&next)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| next.clone());
+    let message = if forgotten {
+        format!("已把下一张「{file_name}」移进软件回收站；当前壁纸不变{index_note}{limit_note}")
+    } else {
+        format!("已把下一张「{file_name}」移进软件回收站；轮播没在运行，预览未更新{index_note}{limit_note}")
+    };
+
+    Ok(DeleteReport {
+        message,
+        removed: next,
+        stored: stored.file.display().to_string(),
+        index_updated: index_note.is_empty(),
+        status: state.playback.status(),
+    })
+}
+
+/// 回收站数量上限（用户 2026-12 的要求）：新放进一张之后若超过上限，
+/// 把**最早进入**的逐出到系统回收站（仍可从桌面回收站还原），直到不超。
+/// 上限为 0 表示不限制（默认）。返回逐出了几条。
+///
+/// 逐出用的是与相册页「删除」同一段逻辑（`trash.discard`），语义一致；
+/// 删当前与删下一张共用这一段，避免两套实现走样（§7.3）。
+fn enforce_trash_limit(trash: &wwp_core::trash::Trash, limit: u32) -> u32 {
+    let mut evicted: u32 = 0;
+    if limit == 0 {
+        return 0;
+    }
+    loop {
+        let items = trash.items();
+        let over = items.len().saturating_sub(limit as usize);
+        if over == 0 {
+            break;
+        }
+        // `items` 按"新的在前"排，因此最老的一条在列表末尾。
+        let Some(oldest) = items.last() else { break };
+        match trash.discard(&oldest.id) {
+            Ok(()) => {
+                evicted += 1;
+                log::info!(
+                    "回收站已达上限 {limit}：已把最早一条「{}」送进系统回收站",
+                    oldest.name
+                );
+            }
+            Err(error) => {
+                log::warn!("回收站上限：未能逐出最早条目（{error}），停止逐出");
+                break;
+            }
+        }
+    }
+    evicted
+}
+
+/// 把"逐出了几条"拼成给用户看的那一小段说明（没逐出时是空串）。
+fn trash_limit_note(limit: u32, evicted: u32) -> String {
+    if evicted > 0 {
+        format!("；回收站已达上限 {limit}，把最早的 {evicted} 条送进了系统回收站")
+    } else {
+        String::new()
+    }
 }
 
 /// 把一张图从它所属图库的索引里移除。

@@ -254,6 +254,12 @@ export function PlaybackPage({ settings, onSettingsChanged, notify }: Props) {
               const report = await api.playbackDeleteCurrent(binding.monitorName);
               notify(report.message);
             }),
+          onDeleteNext: () =>
+            run("删除下一张壁纸", async () => {
+              // 右键 Delete（用户 2026-12）：只删预览里的「下一张」，当前壁纸不动。
+              const report = await api.playbackDeleteNext(binding.monitorName);
+              notify(report.message);
+            }),
         }),
       ),
     ),
@@ -488,6 +494,7 @@ function ScreenCard({
   onNextScreen,
   onPreviousScreen,
   onDeleteCurrent,
+  onDeleteNext,
 }: {
   binding: BindingView;
   saved: MonitorView | undefined;
@@ -522,6 +529,8 @@ function ScreenCard({
   onPreviousScreen: () => Promise<void>;
   /** 把这块屏正在显示的那张图移进软件回收站，并换下一张。 */
   onDeleteCurrent: () => Promise<void>;
+  /** 右键 Delete：只把预览里的「下一张」移进软件回收站，当前壁纸不动。 */
+  onDeleteNext: () => Promise<void>;
 }) {
   // 输入框初值取自**已保存的设置**，这样用户能看到自己上次填了什么。
   // 只显示"生效值"是不够的：改过的东西看不见，用户会以为没保存成功。
@@ -889,6 +898,15 @@ function ScreenCard({
                 disabled: busy || !currentPath,
                 title: currentPath ? TIPS.deleteWallpaper : TIPS.deleteWallpaperDisabled,
                 onClick: () => void onDeleteCurrent(),
+                // 右键 = 只删预览里的「下一张」（用户 2026-12 的要求）：
+                // 当前显示、倒计时与已切换次数都不动。`preventDefault()` 防
+                // WebView2 默认菜单（全局也拦了一道，见 App.tsx）；不调用
+                // `stopPropagation()`，不影响别处。
+                onContextMenu: (event: React.MouseEvent) => {
+                  event.preventDefault();
+                  if (busy || !currentPath) return;
+                  void onDeleteNext();
+                },
               },
               // 用户 2026-12 要求每屏按钮统一英文，2026-12-22 改为 Delete / Stop / Start。
               "Delete",

@@ -324,6 +324,12 @@ const nextScreenCalls: string[] = [];
 const prevScreenCalls: string[] = [];
 
 /**
+ * `playback_delete_next`（右键 Delete，2.2.0）被调用过几次、每次是哪块屏。
+ * 判据 3（`?deletetest=1`）读它：右键必须只走这个命令、且带的是被点那块屏。
+ */
+const deleteNextCalls: string[] = [];
+
+/**
  * 点 NSFW 按钮时前端到底调用了**哪个命令名**（判据 10 读它）。
  *
  * ## 为什么要专门记这个（1.13.0 的第一次交付就栽在这里）
@@ -406,7 +412,7 @@ const fake: Record<string, unknown> = {
   startup_info: {
     // 假后端里唯一一处版本号：跟着 package.json 走，否则截图左下角
     // 会写着一个早就过去的版本，看图的人会以为自检跑的是旧构建。
-    version: "2.0.0",
+    version: "2.2.0",
     build: "2026-10-16",
     root: settingsInfo.dataRoot,
     rootSource: "program-dir",
@@ -528,6 +534,18 @@ window.__TAURI_INTERNALS__ = {
         message: "已把「样例.jpg」移进软件回收站，正在换下一张",
         removed: LIB_A + "\\样例.jpg",
         stored: settingsInfo.dataRoot + "\\data\\trash\\样例.jpg",
+        indexUpdated: true,
+        status: playbackStatus,
+      };
+    }
+    // 2.2.0：右键 Delete = 只删预览里的「下一张」（当前壁纸不动）。
+    if (cmd === "playback_delete_next") {
+      const monitorName = String(args?.monitorName ?? "");
+      deleteNextCalls.push(monitorName);
+      return {
+        message: "已把下一张「样例2.jpg」移进软件回收站；当前壁纸不变",
+        removed: LIB_A + "\\样例2.jpg",
+        stored: settingsInfo.dataRoot + "\\data\\trash\\样例2.jpg",
         indexUpdated: true,
         status: playbackStatus,
       };
@@ -1419,9 +1437,13 @@ function diagProbe() {
 }
 
 /**
- * `?deletetest=1`：点一下播放页上的「删除当前壁纸」，把弹出的提示读出来。
+ * `?deletetest=1`：点一下播放页上的「Delete」（左键删当前），再用右键点一次
+ * （只删下一张），把弹出的提示与接线结果读出来。
  *
- * 验证的是**接线上**：按钮 → `playback_delete_current` → 右上角浮层。
+ * 验证的是**接线上**：左键 → `playback_delete_current` → 右上角浮层；
+ * 右键 → `playback_delete_next`（带被点那块屏的显示器名）→ 右上角浮层。
+ * 另外验一条 2.2.0 的要求：**框架自带的右键菜单必须被全局屏蔽**
+ * （在页面空白处派发一次 contextmenu，事件必须被 `preventDefault`）。
  * 后端那三件事（移动文件、改索引、换下一张）由 `cargo test` 与真机验收，
  * 这里证明不了。
  */
@@ -1430,16 +1452,34 @@ function deleteTest() {
   const button = Array.from(document.querySelectorAll<HTMLButtonElement>(".wwp-btn")).find(
     (b) => b.textContent === "Delete",
   );
+  // 被点那块屏的显示器名（探针从卡片的 data-monitor 读，不猜顺序）。
+  const expectedMonitor =
+    button?.closest(".wwp-card")?.querySelector<HTMLElement>(".wwp-shot-grid")?.dataset.monitor ??
+    "-";
   button?.click();
   window.setTimeout(() => {
-    const toast = document.querySelector(".wwp-toast");
-    const line = document.createElement("pre");
-    line.id = "deletetest";
-    line.textContent =
-      `DELETE_BUTTON_FOUND=${button !== undefined} ` +
-      `DELETE_ENABLED=${button ? !button.disabled : false} ` +
-      `TOAST=${toast?.textContent ?? "（没有提示）"}`;
-    document.body.appendChild(line);
+    const leftToast = document.querySelector(".wwp-toast")?.textContent ?? "（没有提示）";
+    // 背景区域右键：默认菜单被全局监听挡掉（`defaultPrevented` 为真）。
+    const background = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+    document.querySelector(".wwp-title")?.dispatchEvent(background);
+    const defaultPrevented = background.defaultPrevented;
+    const before = deleteNextCalls.length;
+    button?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    window.setTimeout(() => {
+      const rightToast = document.querySelector(".wwp-toast")?.textContent ?? "（没有提示）";
+      const called = deleteNextCalls.slice(before);
+      const line = document.createElement("pre");
+      line.id = "deletetest";
+      line.textContent =
+        `DELETE_BUTTON_FOUND=${button !== undefined} ` +
+        `DELETE_ENABLED=${button ? !button.disabled : false} ` +
+        `TOAST=${leftToast} ` +
+        `DEFAULT_CTX_PREVENTED=${defaultPrevented} ` +
+        `DELETE_NEXT_CALLS=${called.length} ` +
+        `DELETE_NEXT_MONITOR_OK=${called.length === 1 && called[0] === expectedMonitor} ` +
+        `DELETE_NEXT_TOAST=${rightToast}`;
+      document.body.appendChild(line);
+    }, 500);
   }, 500);
 }
 
